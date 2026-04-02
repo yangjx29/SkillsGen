@@ -1,0 +1,6 @@
+torch>=2.0.0
+transformers>=4.36.0
+tqdm
+numpy
+wandb  # optional, for logging
+fire   # optional

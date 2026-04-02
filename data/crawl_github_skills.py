@@ -1,0 +1,567 @@
+"""
+crawl_github_skills.py — Crawl real skill .md files from open-source communities.
+
+Primary sources (matching SkillRouter paper's data origin):
+  1. Claude Skill Registry Core (Majiayu000/claude-skill-registry or similar)
+     — the exact source used in SkillRouter, 51 categories ~78K skills
+  2. SkillsBench repository — tasks/*/skills/SKILL.md files
+  3. GitHub code search — files named SKILL.md across public repos
+  4. awesome-mcp-servers — MCP tool documentation as markdown
+
+Each skill is stored as:
+{
+  "id":          "source:repo:skill_name",
+  "name":        "skill_name",
+  "description": "short description (≤300 chars)",
+  "body":        "full markdown body (implementation, usage, examples)",
+  "category":    "inferred category",
+  "source":      "skillregistry|skillsbench|github",
+  "url":         "https://..."
+}
+
+This format matches SkillRouter's training format:
+  <name> | <description> | <body>
+
+Usage:
+    python data/crawl_github_skills.py \
+        --out_file data/raw_skills.jsonl \
+        --max_skills 80000 \
+        --github_token $GITHUB_TOKEN
+"""
+
+import os
+import re
+import json
+import time
+import base64
+import hashlib
+import argparse
+import requests
+import subprocess
+from pathlib import Path
+from typing import List, Dict, Optional, Iterator
+from collections import Counter
+
+# ---------------------------------------------------------------------------
+# Skill Registry categories (from SkillRouter paper: 51 categories)
+# ---------------------------------------------------------------------------
+KNOWN_CATEGORIES = [
+    "code_execution", "web_search", "file_system", "database", "api_integration",
+    "data_analysis", "communication", "ai_ml", "devops", "security",
+    "finance", "knowledge_retrieval", "text_processing", "image_processing",
+    "math_computation", "system_admin", "network", "testing", "documentation",
+    "version_control", "monitoring", "deployment", "authentication", "caching",
+    "logging", "scheduling", "notification", "translation", "summarization",
+    "code_review", "debugging", "profiling", "visualization", "scraping",
+    "pdf_processing", "email", "calendar", "browser_automation", "cli_tools",
+    "cloud_storage", "vector_db", "graph_db", "time_series", "geospatial",
+    "audio", "video", "healthcare", "legal", "education", "robotics", "general"
+]
+
+
+def infer_category(name: str, description: str, body: str) -> str:
+    text = (name + " " + description + " " + body[:200]).lower()
+    scores = {}
+    keywords = {
+        "code_execution":   ["execute", "run code", "python", "bash", "shell", "sandbox"],
+        "web_search":       ["search", "google", "bing", "web search", "browse", "scrape"],
+        "file_system":      ["file", "read file", "write file", "directory", "path"],
+        "database":         ["database", "sql", "query", "postgres", "mysql", "sqlite"],
+        "api_integration":  ["api", "rest", "http", "request", "endpoint", "webhook"],
+        "data_analysis":    ["analyze", "dataframe", "pandas", "statistics", "csv", "excel"],
+        "communication":    ["email", "slack", "discord", "notify", "message", "send"],
+        "ai_ml":            ["llm", "embedding", "model", "inference", "vector", "gpt"],
+        "devops":           ["docker", "kubernetes", "deploy", "ci/cd", "pipeline"],
+        "security":         ["security", "auth", "encrypt", "vulnerability", "pentest"],
+        "finance":          ["finance", "stock", "trading", "price", "currency", "market"],
+        "knowledge_retrieval": ["retrieval", "rag", "knowledge base", "document search"],
+        "text_processing":  ["summarize", "translate", "parse", "extract text", "nlp"],
+        "version_control":  ["git", "github", "commit", "branch", "pull request"],
+        "browser_automation": ["browser", "selenium", "playwright", "puppeteer", "click"],
+        "healthcare":       ["medical", "clinical", "patient", "diagnosis", "health"],
+        "geospatial":       ["geo", "map", "location", "coordinates", "spatial"],
+    }
+    for cat, kws in keywords.items():
+        scores[cat] = sum(1 for kw in kws if kw in text)
+    best = max(scores.items(), key=lambda x: x[1])
+    return best[0] if best[1] > 0 else "general"
+
+
+# ---------------------------------------------------------------------------
+# Markdown skill parser
+# ---------------------------------------------------------------------------
+
+def parse_skill_md(content: str, name_hint: str = "") -> Dict:
+    """
+    Parse a SKILL.md file into {name, description, body}.
+
+    SkillsBench format:
+      # Skill Name
+      Brief description on first paragraph.
+      ## Instructions / Usage / ...
+      Full body content.
+
+    Returns dict with name, description, body.
+    """
+    lines = content.strip().split("\n")
+
+    # Extract name from first heading or file name hint
+    name = name_hint
+    start_idx = 0
+    if lines and lines[0].startswith("#"):
+        name = re.sub(r'^#+\s*', '', lines[0]).strip()
+        name = re.sub(r'[^\w\s\-]', '', name).strip()
+        name = re.sub(r'\s+', '_', name).lower()[:60]
+        start_idx = 1
+
+    if not name:
+        name = name_hint or "unknown_skill"
+
+    # First non-empty paragraph after the heading = description
+    description = ""
+    body_start = start_idx
+    for i, line in enumerate(lines[start_idx:], start=start_idx):
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            description = stripped[:300]
+            body_start = start_idx
+            break
+        elif stripped.startswith("#"):
+            body_start = i
+            break
+
+    # Everything from body_start onward = body
+    body = "\n".join(lines[body_start:]).strip()
+
+    # If description not found, use first sentence of body
+    if not description and body:
+        first_sentence = re.split(r'[.!?\n]', body)[0].strip()
+        description = first_sentence[:300]
+
+    return {
+        "name":        name,
+        "description": description,
+        "body":        body,
+    }
+
+
+# ---------------------------------------------------------------------------
+# GitHub API helper
+# ---------------------------------------------------------------------------
+
+class GitHubClient:
+    BASE = "https://api.github.com"
+
+    def __init__(self, token: Optional[str] = None):
+        self.session = requests.Session()
+        self.session.headers.update({
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        })
+        if token:
+            self.session.headers["Authorization"] = f"Bearer {token}"
+
+    def get(self, url: str, params: dict = None) -> dict:
+        for attempt in range(3):
+            try:
+                r = self.session.get(url, params=params, timeout=20)
+                if r.status_code == 403:
+                    reset = int(r.headers.get("X-RateLimit-Reset", time.time() + 60))
+                    wait = max(reset - time.time() + 2, 5)
+                    print(f"  Rate limited. Waiting {wait:.0f}s...")
+                    time.sleep(wait)
+                    continue
+                if r.status_code in (404, 422):
+                    return {}
+                r.raise_for_status()
+                return r.json()
+            except Exception as e:
+                if attempt == 2:
+                    return {}
+                time.sleep(2 ** attempt)
+        return {}
+
+    def get_file_content(self, owner: str, repo: str, path: str) -> str:
+        data = self.get(f"{self.BASE}/repos/{owner}/{repo}/contents/{path}")
+        if not data or "content" not in data:
+            return ""
+        try:
+            return base64.b64decode(data["content"]).decode("utf-8", errors="replace")
+        except Exception:
+            return ""
+
+    def get_tree(self, owner: str, repo: str, branch: str = "main") -> List[dict]:
+        for b in [branch, "master"]:
+            data = self.get(
+                f"{self.BASE}/repos/{owner}/{repo}/git/trees/{b}",
+                {"recursive": "1"}
+            )
+            if data.get("tree"):
+                return data["tree"]
+        return []
+
+    def search_repos(self, query: str, max_results: int = 500) -> List[dict]:
+        repos, page = [], 1
+        while len(repos) < max_results:
+            data = self.get(f"{self.BASE}/search/repositories", {
+                "q": query, "sort": "stars", "order": "desc",
+                "per_page": 30, "page": page
+            })
+            items = data.get("items", [])
+            if not items:
+                break
+            repos.extend(items)
+            page += 1
+            time.sleep(0.5)
+        return repos[:max_results]
+
+    def search_code(self, query: str, max_results: int = 100) -> List[dict]:
+        """Search GitHub code (requires auth for full results)."""
+        results, page = [], 1
+        while len(results) < max_results:
+            data = self.get(f"{self.BASE}/search/code", {
+                "q": query, "per_page": 30, "page": page
+            })
+            items = data.get("items", [])
+            if not items:
+                break
+            results.extend(items)
+            page += 1
+            time.sleep(1)
+        return results[:max_results]
+
+
+# ---------------------------------------------------------------------------
+# Source 1: Claude Skill Registry (primary source from SkillRouter paper)
+# ---------------------------------------------------------------------------
+
+SKILL_REGISTRY_REPOS = [
+    # Possible repos matching "Majiayu000" / Claude Skill Registry Core
+    ("majiayu000",  "claude-skill-registry"),
+    ("majiayu000",  "skills"),
+    ("anthropics",  "claude-skills"),
+    # Community skill repos
+    ("benchflow-ai", "skillsbench"),
+]
+
+def crawl_skill_registry(client: GitHubClient) -> List[Dict]:
+    """Crawl Claude Skill Registry — SkillRouter's primary data source."""
+    skills = []
+    for owner, repo in SKILL_REGISTRY_REPOS:
+        print(f"  Trying skill registry: {owner}/{repo}")
+        tree = client.get_tree(owner, repo)
+        if not tree:
+            continue
+
+        # Find all .md files in skills/ directories or named SKILL.md
+        md_files = [
+            f for f in tree
+            if f.get("type") == "blob"
+            and f["path"].endswith(".md")
+            and (
+                "skill" in f["path"].lower()
+                or f["path"].lower().endswith("skill.md")
+                or "/skills/" in f["path"].lower()
+            )
+        ]
+        print(f"    Found {len(md_files)} skill .md files in {owner}/{repo}")
+
+        for file_info in md_files:
+            content = client.get_file_content(owner, repo, file_info["path"])
+            if not content or len(content) < 50:
+                continue
+
+            # Extract name hint from file path
+            name_hint = Path(file_info["path"]).stem.lower()
+            if name_hint in ("skill", "readme", "index"):
+                name_hint = Path(file_info["path"]).parent.name.lower()
+
+            parsed = parse_skill_md(content, name_hint=name_hint)
+            if not parsed["description"] and not parsed["body"]:
+                continue
+
+            skill_id = f"registry:{owner}/{repo}:{parsed['name']}"
+            skills.append({
+                "id":          skill_id,
+                "name":        parsed["name"],
+                "description": parsed["description"],
+                "body":        parsed["body"],
+                "category":    infer_category(parsed["name"], parsed["description"], parsed["body"]),
+                "source":      "skillregistry",
+                "url":         f"https://github.com/{owner}/{repo}/blob/main/{file_info['path']}",
+            })
+            time.sleep(0.1)
+
+    print(f"  Skill registry total: {len(skills)} skills")
+    return skills
+
+
+# ---------------------------------------------------------------------------
+# Source 2: SkillsBench repository
+# ---------------------------------------------------------------------------
+
+def crawl_skillsbench(client: GitHubClient, repo_dir: Optional[str] = None) -> List[Dict]:
+    """Crawl SkillsBench tasks/*/skills/SKILL.md files."""
+    skills = []
+    owner, repo = "benchflow-ai", "skillsbench"
+
+    if repo_dir and Path(repo_dir).exists():
+        # Use local clone
+        for skill_path in Path(repo_dir).rglob("SKILL.md"):
+            content = skill_path.read_text(encoding="utf-8", errors="replace")
+            domain  = skill_path.parts[-4] if len(skill_path.parts) >= 4 else "general"
+            task    = skill_path.parts[-3] if len(skill_path.parts) >= 3 else "unknown"
+            name_hint = f"{domain}_{task}"
+
+            parsed = parse_skill_md(content, name_hint=name_hint)
+            skill_id = f"skillsbench:{domain}:{task}"
+            skills.append({
+                "id":          skill_id,
+                "name":        parsed["name"],
+                "description": parsed["description"],
+                "body":        parsed["body"],
+                "category":    domain,
+                "source":      "skillsbench",
+                "url":         f"https://github.com/{owner}/{repo}",
+            })
+    else:
+        # Try via API
+        print(f"  Crawling SkillsBench via API: {owner}/{repo}")
+        tree = client.get_tree(owner, repo)
+        skill_files = [
+            f for f in tree
+            if f.get("type") == "blob"
+            and f["path"].lower().endswith("skill.md")
+        ]
+        print(f"    Found {len(skill_files)} SKILL.md files")
+
+        for file_info in skill_files:
+            content = client.get_file_content(owner, repo, file_info["path"])
+            if not content:
+                continue
+            parts    = file_info["path"].split("/")
+            domain   = parts[1] if len(parts) >= 3 else "general"
+            task     = parts[2] if len(parts) >= 4 else "unknown"
+            name_hint = f"{domain}_{task}"
+
+            parsed = parse_skill_md(content, name_hint=name_hint)
+            skill_id = f"skillsbench:{domain}:{task}"
+            skills.append({
+                "id":          skill_id,
+                "name":        parsed["name"],
+                "description": parsed["description"],
+                "body":        parsed["body"],
+                "category":    domain,
+                "source":      "skillsbench",
+                "url":         f"https://github.com/{owner}/{repo}/blob/main/{file_info['path']}",
+            })
+            time.sleep(0.1)
+
+    print(f"  SkillsBench total: {len(skills)} skills")
+    return skills
+
+
+# ---------------------------------------------------------------------------
+# Source 3: GitHub SKILL.md / Claude Code skills search
+# ---------------------------------------------------------------------------
+
+GITHUB_SEARCH_QUERIES = [
+    # Direct skill file searches
+    'filename:SKILL.md "## Instructions"',
+    'filename:SKILL.md "## Description"',
+    'filename:SKILL.md "## Usage"',
+    # Claude Code community skills
+    'path:.claude/skills extension:md "skill"',
+    # MCP server documentation (tool docs as markdown)
+    'filename:README.md "mcp" "tools" "## Tools" stars:>5',
+    # Agent skill repositories
+    'topic:agent-skills extension:md filename:skill',
+    'topic:mcp-server "## Tools" extension:md stars:>10',
+]
+
+def crawl_github_skill_files(client: GitHubClient, max_per_query: int = 200) -> List[Dict]:
+    """Search GitHub for SKILL.md files and extract skill content."""
+    skills = []
+    seen_repos = set()
+
+    for query in GITHUB_SEARCH_QUERIES:
+        print(f"  Code search: {query[:60]}...")
+        results = client.search_code(query, max_results=max_per_query)
+
+        for item in results:
+            repo_full = item["repository"]["full_name"]
+            file_path = item["path"]
+            owner, repo_name = repo_full.split("/", 1)
+
+            if repo_full in seen_repos and file_path not in ["SKILL.md", "skill.md"]:
+                continue
+
+            content = client.get_file_content(owner, repo_name, file_path)
+            if not content or len(content) < 100:
+                continue
+
+            name_hint = Path(file_path).stem.lower()
+            if name_hint in ("readme", "index"):
+                name_hint = repo_name.lower().replace("-", "_")
+
+            # For README files, only take a subset of sections as "skills"
+            if file_path.lower() == "readme.md":
+                sub_skills = _extract_tool_sections_from_readme(
+                    content, repo_full, item["repository"].get("html_url", "")
+                )
+                skills.extend(sub_skills)
+                seen_repos.add(repo_full)
+                continue
+
+            parsed = parse_skill_md(content, name_hint=name_hint)
+            if len(parsed["body"]) < 50:
+                continue
+
+            skill_id = f"github:{repo_full}:{parsed['name']}"
+            skills.append({
+                "id":          skill_id,
+                "name":        parsed["name"],
+                "description": parsed["description"],
+                "body":        parsed["body"],
+                "category":    infer_category(parsed["name"], parsed["description"], parsed["body"]),
+                "source":      "github",
+                "url":         item["repository"].get("html_url", ""),
+            })
+            time.sleep(0.15)
+
+    print(f"  GitHub file search total: {len(skills)} skills")
+    return skills
+
+
+def _extract_tool_sections_from_readme(content: str, repo_full: str, url: str) -> List[Dict]:
+    """Extract individual tool/skill sections from a README."""
+    skills = []
+    # Find ## Tools or ## Available Tools section
+    tool_section_match = re.search(
+        r'## (?:Available )?Tools?\n([\s\S]+?)(?=\n## |\Z)', content, re.I
+    )
+    if not tool_section_match:
+        return []
+
+    tool_section = tool_section_match.group(1)
+    # Each ### subsection is a tool
+    for m in re.finditer(r'###\s+(.+?)\n([\s\S]+?)(?=\n###|\Z)', tool_section):
+        tool_name = m.group(1).strip()
+        tool_body = m.group(2).strip()
+        if len(tool_body) < 30:
+            continue
+
+        name = re.sub(r'[^\w]', '_', tool_name.lower())[:50]
+        first_line = tool_body.split('\n')[0].strip('`').strip()
+        description = first_line[:300]
+
+        skills.append({
+            "id":          f"github:{repo_full}:{name}",
+            "name":        name,
+            "description": description,
+            "body":        tool_body,
+            "category":    infer_category(name, description, tool_body),
+            "source":      "github",
+            "url":         url,
+        })
+    return skills
+
+
+# ---------------------------------------------------------------------------
+# Deduplication
+# ---------------------------------------------------------------------------
+
+def deduplicate(skills: List[Dict]) -> List[Dict]:
+    seen = set()
+    result = []
+    for s in skills:
+        # Key: name + first 100 chars of description
+        raw = f"{s['name']}:{s['description'][:100]}"
+        key = hashlib.md5(raw.encode()).hexdigest()
+        if key not in seen:
+            seen.add(key)
+            result.append(s)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out_file",      default="data/raw_skills.jsonl")
+    parser.add_argument("--max_skills",    type=int, default=80000)
+    parser.add_argument("--github_token",  default=os.environ.get("GITHUB_TOKEN"))
+    parser.add_argument("--skillsbench_dir", default=None,
+                        help="Local clone of SkillsBench repo (optional)")
+    parser.add_argument("--resume",        action="store_true")
+    args = parser.parse_args()
+
+    os.makedirs(os.path.dirname(args.out_file) or ".", exist_ok=True)
+    client = GitHubClient(token=args.github_token)
+
+    # Load existing skills if resuming
+    seen_ids = set()
+    all_skills = []
+    if args.resume and os.path.exists(args.out_file):
+        with open(args.out_file) as f:
+            for line in f:
+                try:
+                    s = json.loads(line)
+                    seen_ids.add(s["id"])
+                    all_skills.append(s)
+                except Exception:
+                    pass
+        print(f"Resuming: {len(all_skills)} existing skills")
+
+    def add_skills(new_skills: List[Dict]):
+        added = 0
+        for s in new_skills:
+            if s["id"] not in seen_ids and len(all_skills) < args.max_skills:
+                seen_ids.add(s["id"])
+                all_skills.append(s)
+                added += 1
+        return added
+
+    # ── Source 1: Claude Skill Registry ───────────────────────────────────────
+    print("\n=== Source 1: Claude Skill Registry ===")
+    registry_skills = crawl_skill_registry(client)
+    n = add_skills(registry_skills)
+    print(f"Added {n} skills from registry. Total: {len(all_skills)}")
+
+    # ── Source 2: SkillsBench ─────────────────────────────────────────────────
+    print("\n=== Source 2: SkillsBench ===")
+    bench_skills = crawl_skillsbench(client, repo_dir=args.skillsbench_dir)
+    n = add_skills(bench_skills)
+    print(f"Added {n} skills from SkillsBench. Total: {len(all_skills)}")
+
+    # ── Source 3: GitHub SKILL.md search ──────────────────────────────────────
+    if len(all_skills) < args.max_skills:
+        print("\n=== Source 3: GitHub SKILL.md search ===")
+        github_skills = crawl_github_skill_files(client, max_per_query=300)
+        n = add_skills(github_skills)
+        print(f"Added {n} skills from GitHub. Total: {len(all_skills)}")
+
+    # Deduplicate and write
+    all_skills = deduplicate(all_skills)
+    print(f"\nTotal unique skills after dedup: {len(all_skills)}")
+
+    with open(args.out_file, "w") as f:
+        for s in all_skills:
+            f.write(json.dumps(s, ensure_ascii=False) + "\n")
+    print(f"Saved to {args.out_file}")
+
+    # Stats
+    cats = Counter(s["category"] for s in all_skills)
+    srcs = Counter(s["source"]   for s in all_skills)
+    print(f"\nSource distribution:")
+    for src, count in srcs.most_common():
+        print(f"  {src:20s} {count:6d}")
+    print(f"\nTop 15 categories:")
+    for cat, count in cats.most_common(15):
+        print(f"  {cat:30s} {count:6d}")
+
+
+if __name__ == "__main__":
+    main()
