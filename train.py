@@ -69,6 +69,8 @@ def main():
     parser.add_argument("--log_every",     type=int,   default=50)
     parser.add_argument("--seed",          type=int,   default=1)
     parser.add_argument("--use_wandb",     action="store_true")
+    parser.add_argument("--allow_skill_context_gradient", action="store_true",
+                        help="Allow subsequent token losses to backprop into injected skill embeddings")
     args = parser.parse_args()
 
     # Reproducibility
@@ -88,7 +90,12 @@ def main():
 
     # Build model
     print(f"Loading base model: {args.model}")
-    model = SkillLM(args.model, skill_dict, device=device)
+    model = SkillLM(
+        args.model,
+        skill_dict,
+        device=device,
+        allow_skill_context_gradient=args.allow_skill_context_gradient,
+    )
     print(f"  vocab_size={model.vocab_size}, hidden_dim={model.model.config.hidden_size}")
     print(f"  skill_embed params: {model.skill_embed.weight.numel():,}")
 

@@ -26,7 +26,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 from typing import List, Dict, Optional, Tuple
-import json
 
 
 class SkillLM(nn.Module):
@@ -36,9 +35,11 @@ class SkillLM(nn.Module):
         skill_dict: Dict[str, int],   # {"<web_search>": 0, "<calculator>": 1, ...}
         load_path: Optional[str] = None,
         device: str = "cuda",
+        allow_skill_context_gradient: bool = False,
     ):
         super().__init__()
         self.device = device
+        self.allow_skill_context_gradient = allow_skill_context_gradient
         self.skill_dict = skill_dict
         self.skill_list = {v: k for k, v in skill_dict.items()}   # id -> name
         self.num_skills = len(skill_dict)
@@ -84,10 +85,20 @@ class SkillLM(nn.Module):
         state = torch.load(path, map_location=self.device)
         if isinstance(state, torch.Tensor):
             state = {"weight": state}
-        if state["weight"].shape[0] > self.num_skills:
-            state["weight"] = state["weight"][: self.num_skills]
-        self.skill_embed.load_state_dict(state)
-        print(f"Loaded skill embeddings from {path}")
+        loaded_weight = state["weight"].to(self.skill_embed.weight.device, dtype=self.skill_embed.weight.dtype)
+        current_weight = self.skill_embed.weight.data
+
+        rows = min(current_weight.shape[0], loaded_weight.shape[0])
+        cols = min(current_weight.shape[1], loaded_weight.shape[1])
+        current_weight[:rows, :cols].copy_(loaded_weight[:rows, :cols])
+
+        if current_weight.shape != loaded_weight.shape:
+            print(
+                "Loaded skill embeddings partially from "
+                f"{path} (checkpoint={tuple(loaded_weight.shape)}, current={tuple(current_weight.shape)})"
+            )
+        else:
+            print(f"Loaded skill embeddings from {path}")
 
     def _get_word_embeds(self, input_ids: torch.Tensor) -> torch.Tensor:
         """Convert token ids to embeddings using the frozen LM embedding table."""
@@ -158,15 +169,30 @@ class SkillLM(nn.Module):
         the no_grad context below and rely solely on requires_grad=False for the
         model parameters.
         """
-        with torch.no_grad():
+        if self.allow_skill_context_gradient:
             out = self.model(
                 inputs_embeds=inputs_embeds,
                 output_hidden_states=True,
                 return_dict=True,
             )
+        else:
+            with torch.no_grad():
+                out = self.model(
+                    inputs_embeds=inputs_embeds,
+                    output_hidden_states=True,
+                    return_dict=True,
+                )
         h = out.hidden_states[-1].float()       # (bsz, T, D)
         token_logits = out.logits.float()       # (bsz, T, V)
         return token_logits, h
+
+    def _forward_base(
+        self,
+        input_ids: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Run the frozen LM on token ids without any skill injection."""
+        inputs_embeds = self._get_word_embeds(input_ids).to(self.model.dtype)
+        return self._forward_embeds(inputs_embeds)
 
     # ------------------------------------------------------------------
     # Training
@@ -187,9 +213,34 @@ class SkillLM(nn.Module):
         The forward pass uses inputs_embeds (not input_ids) so that skill positions
         carry the correct trainable embedding, matching the inference code path.
         """
-        input_ids       = batch["input_ids"].to(self.device)        # (1, T)
-        labels          = batch["labels"].to(self.device)            # (1, T)
-        skill_positions = batch.get("skill_positions", {})           # {pos: skill_id}
+        input_ids = batch["input_ids"].to(self.device)              # (1, T)
+
+        if "target_skill_id" in batch:
+            target_skill_id = int(batch["target_skill_id"])
+            token_logits, h = self._forward_base(input_ids)         # (1,T,V), (1,T,D)
+            skill_logits = self.skill_embed(h)                      # (1, T, K)
+            concat_logits = torch.cat([token_logits, skill_logits], dim=-1)
+
+            next_step_logits = concat_logits[:, -1, :]              # (1, V+K)
+            target = torch.tensor(
+                [self.vocab_size + target_skill_id],
+                device=self.device,
+                dtype=torch.long,
+            )
+            loss = F.cross_entropy(next_step_logits, target)
+
+            pred_id = torch.argmax(next_step_logits, dim=-1).item()
+            tp_list, pred_list, true_list = [], [], []
+            for skill_id in range(self.num_skills):
+                target_token = self.vocab_size + skill_id
+                tp_list.append(int(pred_id == target_token and target.item() == target_token))
+                pred_list.append(int(pred_id == target_token))
+                true_list.append(int(target.item() == target_token))
+
+            return loss, {"tp": tp_list, "pred": pred_list, "true": true_list}
+
+        labels = batch["labels"].to(self.device)                    # (1, T)
+        skill_positions = batch.get("skill_positions", {})          # {pos: skill_id}
 
         # Build inputs_embeds: regular token embeds, with skill positions replaced
         inputs_embeds = self._build_inputs_embeds(input_ids, skill_positions)

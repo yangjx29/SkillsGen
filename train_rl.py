@@ -46,6 +46,7 @@ from typing import Dict, List, Tuple, Optional
 
 sys.path.insert(0, os.path.dirname(__file__))
 from model.skill_lm import SkillLM
+from data.skill_dataset import prepare_token_indices
 
 
 # ---------------------------------------------------------------------------
@@ -121,28 +122,92 @@ class GeneratedSkillDataset:
             padding=False,
         )
         input_ids = enc["input_ids"].squeeze(0)   # (T,)
-        labels    = input_ids.clone()
-
-        # The skill token should be predicted at the LAST position
-        # (immediately after the prompt ends)
-        # Set last position label to vocab_size + skill_id
-        skill_pos = len(input_ids) - 1
-        labels[skill_pos] = self.vocab_size + skill_id
-
-        # skill_positions: {seq_pos → skill_id}
-        # Used by _build_inputs_embeds so the forward pass injects the trainable
-        # skill embedding at this position (train-inference consistency).
-        skill_positions = {skill_pos: skill_id}
 
         q_field = sample.get("query") or sample.get("question", "")
         return {
-            "input_ids":       input_ids.unsqueeze(0),
-            "labels":          labels.unsqueeze(0),
-            "skill_id":        skill_id,
-            "skill_key":       skill_key,
-            "skill_positions": skill_positions,
-            "question":        q_field,
-            "difficulty":      sample.get("difficulty", sample.get("neg_type", "medium")),
+            "input_ids":        input_ids.unsqueeze(0),
+            "target_skill_id":  skill_id,
+            "skill_id":         skill_id,
+            "skill_key":        skill_key,
+            "question":         q_field,
+            "prompt":           prompt,
+            "difficulty":       sample.get("difficulty", sample.get("neg_type", "medium")),
+        }
+
+
+class SequenceSkillDataset:
+    """
+    Builds full-sequence supervision examples where the target text contains
+    an explicit skill marker, so the injected skill embedding can be trained
+    to improve downstream continuation.
+    """
+
+    def __init__(
+        self,
+        samples: List[Dict],
+        skill_dict: Dict[str, int],
+        tokenizer,
+        max_length: int = 256,
+        only_skilltoken: bool = False,
+    ):
+        self.samples = samples
+        self.skill_dict = skill_dict
+        self.tokenizer = tokenizer
+        self.vocab_size = tokenizer.vocab_size
+        self.max_length = max_length
+        self.only_skilltoken = only_skilltoken
+
+    def __len__(self):
+        return len(self.samples)
+
+    def __getitem__(self, idx):
+        sample = self.samples[idx]
+        skill_key = sample.get("skill_key") or f"<{sample['skill_name']}>"
+        skill_id = self.skill_dict[skill_key]
+        skill_marker = sample.get("skill_marker", skill_key)
+
+        text = sample.get("text") or sample.get("full_text")
+        if text is None:
+            question = sample.get("query") or sample.get("question", "")
+            action = sample.get("action")
+            if action is None:
+                action = f"{skill_marker}()"
+            text = f"Task: {question}\nAction: {action}".strip()
+
+        spans = prepare_token_indices(text, [skill_marker], self.tokenizer)
+        if not spans:
+            raise ValueError(f"Could not locate skill marker {skill_marker} in sample: {text[:120]}")
+
+        start = spans[0]["start_token_idx"]
+        end = spans[0]["end_token_idx"]
+
+        enc = self.tokenizer(
+            text,
+            return_tensors="pt",
+            truncation=True,
+            max_length=self.max_length,
+            padding=False,
+        )
+        input_ids = enc["input_ids"].squeeze(0)
+        labels = input_ids.clone()
+
+        if start < len(labels):
+            labels[start] = self.vocab_size + skill_id
+        for pos in range(start + 1, min(end, len(labels))):
+            labels[pos] = -100
+
+        if self.only_skilltoken:
+            mask = labels < self.vocab_size
+            labels[mask] = -100
+
+        return {
+            "input_ids": input_ids.unsqueeze(0),
+            "labels": labels.unsqueeze(0),
+            "skill_positions": {start: skill_id},
+            "skill_id": skill_id,
+            "skill_key": skill_key,
+            "skill_marker": skill_marker,
+            "text": text,
         }
 
 
@@ -340,7 +405,15 @@ def compute_metrics(results, skill_list):
             "tp": all_tp, "pred": all_pred, "true": all_true}
 
 
-def train_supervised(args, model: SkillLM, train_dataset, val_dataset, skill_list):
+def train_supervised(
+    args,
+    model: SkillLM,
+    train_dataset,
+    val_dataset,
+    skill_list,
+    sequence_train_dataset=None,
+    sequence_val_dataset=None,
+):
     """Phase 1: Supervised cross-entropy on skill token positions."""
     print("\n=== Phase 1: Supervised Pre-training ===")
 
@@ -348,10 +421,10 @@ def train_supervised(args, model: SkillLM, train_dataset, val_dataset, skill_lis
         [p for p in model.parameters() if p.requires_grad], lr=args.lr
     )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=args.num_epochs * len(train_dataset)
+        optimizer, T_max=max(1, args.num_epochs_supervised * len(train_dataset))
     )
 
-    best_f1    = 0.0
+    best_f1    = -1.0
     best_path  = None
     save_dir   = os.path.join(args.save_dir, "phase1")
     os.makedirs(save_dir, exist_ok=True)
@@ -367,7 +440,21 @@ def train_supervised(args, model: SkillLM, train_dataset, val_dataset, skill_lis
         for step, idx in enumerate(tqdm(indices, desc=f"Epoch {epoch+1}")):
             batch = train_dataset[idx]
             optimizer.zero_grad()
-            loss, result = model.get_loss(batch)
+            sel_loss, result = model.get_loss(batch)
+            loss = sel_loss
+
+            if args.supervised_objective in ("sequence", "mixed"):
+                if sequence_train_dataset is None:
+                    raise ValueError(
+                        f"supervised_objective={args.supervised_objective} requires sequence supervision data"
+                    )
+                seq_batch = sequence_train_dataset[idx]
+                seq_loss, _ = model.get_loss(seq_batch)
+                if args.supervised_objective == "sequence":
+                    loss = args.sequence_loss_weight * seq_loss
+                else:
+                    loss = sel_loss + args.sequence_loss_weight * seq_loss
+
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
@@ -391,8 +478,16 @@ def train_supervised(args, model: SkillLM, train_dataset, val_dataset, skill_lis
         with torch.no_grad():
             for idx in range(len(val_dataset)):
                 batch = val_dataset[idx]
-                loss, result = model.get_loss(batch)
-                val_loss += loss.item()
+                sel_loss, result = model.get_loss(batch)
+                total_eval_loss = sel_loss
+                if args.supervised_objective in ("sequence", "mixed") and sequence_val_dataset is not None:
+                    seq_batch = sequence_val_dataset[idx]
+                    seq_loss, _ = model.get_loss(seq_batch)
+                    if args.supervised_objective == "sequence":
+                        total_eval_loss = args.sequence_loss_weight * seq_loss
+                    else:
+                        total_eval_loss = sel_loss + args.sequence_loss_weight * seq_loss
+                val_loss += total_eval_loss.item()
                 for k, v in result.items():
                     val_results[k].append(v)
 
@@ -439,7 +534,7 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
     save_dir = os.path.join(args.save_dir, "phase2")
     os.makedirs(save_dir, exist_ok=True)
 
-    best_sel_acc = 0.0
+    best_sel_acc = -1.0
 
     for epoch in range(args.num_epochs_rl):
         model.train()
@@ -539,9 +634,13 @@ def main():
     parser.add_argument("--model",      default="/home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct")
     parser.add_argument("--load_path",  default=None, help="Pre-trained skill_embed checkpoint")
     parser.add_argument("--save_dir",   default="checkpoints/rl")
+    parser.add_argument("--allow_skill_context_gradient", action="store_true",
+                        help="Allow gradients from post-skill tokens to flow into skill embeddings")
 
     # Data
     parser.add_argument("--train_file",      default="data/train_questions_dedup.jsonl")
+    parser.add_argument("--val_file",        default=None,
+                        help="Optional explicit validation file. If omitted, split from train_file.")
     parser.add_argument("--val_split",       type=float, default=0.1)
     parser.add_argument("--skill_dict_file", default=None,
                         help="JSON mapping skill names to IDs. Auto-built from data if not provided.")
@@ -555,6 +654,13 @@ def main():
     # Supervised phase
     parser.add_argument("--num_epochs_supervised", type=int, default=20)
     parser.add_argument("--lr",                    type=float, default=1e-3)
+    parser.add_argument(
+        "--supervised_objective",
+        default="selection",
+        choices=["selection", "sequence", "mixed"],
+        help="Selection trains routing; sequence trains post-skill continuation; mixed does both.",
+    )
+    parser.add_argument("--sequence_loss_weight", type=float, default=1.0)
 
     # RL phase
     parser.add_argument("--num_epochs_rl",  type=int,   default=10)
@@ -582,19 +688,26 @@ def main():
     print(f"Device: {device}")
     print(f"Base model: {args.model}")
 
+    if args.supervised_objective in ("sequence", "mixed") and not args.allow_skill_context_gradient:
+        print("Enabling allow_skill_context_gradient for sequence-based supervision.")
+        args.allow_skill_context_gradient = True
+
     # Build skill dict from training data
     if args.skill_dict_file and os.path.exists(args.skill_dict_file):
         skill_dict = json.load(open(args.skill_dict_file))
     else:
         print("Building skill dict from training data...")
         skill_names = set()
-        with open(args.train_file) as f:
-            for line in f:
-                try:
-                    ex = json.loads(line)
-                    skill_names.add(f"<{ex['skill_name']}>")
-                except Exception:
-                    pass
+        for data_file in [args.train_file, args.val_file]:
+            if not data_file:
+                continue
+            with open(data_file) as f:
+                for line in f:
+                    try:
+                        ex = json.loads(line)
+                        skill_names.add(f"<{ex['skill_name']}>")
+                    except Exception:
+                        pass
         skill_dict = {s: i for i, s in enumerate(sorted(skill_names))}
         print(f"  Found {len(skill_dict)} unique skills")
 
@@ -608,18 +721,16 @@ def main():
 
     # Load model
     print(f"Loading SkillLM ({len(skill_dict)} skills)...")
-    model = SkillLM(args.model, skill_dict, load_path=args.load_path, device=device)
-
-    # Load and split dataset
-    from model.skill_lm import SkillLM as _  # ensure imports are clean
-    full_dataset = GeneratedSkillDataset(
-        args.train_file, skill_dict, model.tokenizer,
-        model.vocab_size, max_length=args.max_length
+    model = SkillLM(
+        args.model,
+        skill_dict,
+        load_path=args.load_path,
+        device=device,
+        allow_skill_context_gradient=args.allow_skill_context_gradient,
     )
-    n_val   = max(1, int(len(full_dataset) * args.val_split))
-    n_train = len(full_dataset) - n_val
-    indices = list(range(len(full_dataset)))
-    random.shuffle(indices)
+
+    # Load datasets
+    from model.skill_lm import SkillLM as _  # ensure imports are clean
 
     class SubsetDataset:
         def __init__(self, dataset, indices):
@@ -628,13 +739,81 @@ def main():
         def __len__(self): return len(self.indices)
         def __getitem__(self, i): return self.dataset[self.indices[i]]
 
-    train_dataset = SubsetDataset(full_dataset, indices[:n_train])
-    val_dataset   = SubsetDataset(full_dataset, indices[n_train:])
-    print(f"Train: {len(train_dataset)}  Val: {len(val_dataset)}")
+    def has_sequence_supervision(samples: List[Dict]) -> bool:
+        return any(
+            ("text" in sample) or ("full_text" in sample) or ("action" in sample)
+            for sample in samples
+        )
+
+    train_source_dataset = GeneratedSkillDataset(
+        args.train_file, skill_dict, model.tokenizer,
+        model.vocab_size, max_length=args.max_length
+    )
+
+    if args.val_file:
+        val_source_dataset = GeneratedSkillDataset(
+            args.val_file, skill_dict, model.tokenizer,
+            model.vocab_size, max_length=args.max_length
+        )
+        train_dataset = train_source_dataset
+        val_dataset = val_source_dataset
+        print(f"Train: {len(train_dataset)}  Val: {len(val_dataset)}")
+
+        sequence_train_dataset = None
+        sequence_val_dataset = None
+        if has_sequence_supervision(train_source_dataset.samples):
+            sequence_train_dataset = SequenceSkillDataset(
+                train_source_dataset.samples,
+                skill_dict,
+                model.tokenizer,
+                max_length=args.max_length,
+            )
+        if has_sequence_supervision(val_source_dataset.samples):
+            sequence_val_dataset = SequenceSkillDataset(
+                val_source_dataset.samples,
+                skill_dict,
+                model.tokenizer,
+                max_length=args.max_length,
+            )
+    else:
+        n_val   = max(1, int(len(train_source_dataset) * args.val_split))
+        n_train = len(train_source_dataset) - n_val
+        indices = list(range(len(train_source_dataset)))
+        random.shuffle(indices)
+
+        train_dataset = SubsetDataset(train_source_dataset, indices[:n_train])
+        val_dataset   = SubsetDataset(train_source_dataset, indices[n_train:])
+        print(f"Train: {len(train_dataset)}  Val: {len(val_dataset)}")
+
+        sequence_train_dataset = None
+        sequence_val_dataset = None
+        if has_sequence_supervision(train_source_dataset.samples):
+            sequence_dataset = SequenceSkillDataset(
+                train_source_dataset.samples,
+                skill_dict,
+                model.tokenizer,
+                max_length=args.max_length,
+            )
+            sequence_train_dataset = SubsetDataset(sequence_dataset, indices[:n_train])
+            sequence_val_dataset = SubsetDataset(sequence_dataset, indices[n_train:])
+
+    if args.supervised_objective in ("sequence", "mixed") and sequence_train_dataset is None:
+        raise ValueError(
+            f"supervised_objective={args.supervised_objective} requires training samples with "
+            "'text', 'full_text', or 'action' fields."
+        )
 
     # Run phases
     if args.phase in ("supervised", "both"):
-        best_phase1 = train_supervised(args, model, train_dataset, val_dataset, skill_list)
+        best_phase1 = train_supervised(
+            args,
+            model,
+            train_dataset,
+            val_dataset,
+            skill_list,
+            sequence_train_dataset=sequence_train_dataset,
+            sequence_val_dataset=sequence_val_dataset,
+        )
         if args.phase == "both" and best_phase1:
             print(f"\nLoading best Phase 1 checkpoint: {best_phase1}")
             model._load_skill_embeddings(best_phase1)

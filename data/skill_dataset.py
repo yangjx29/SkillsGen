@@ -48,15 +48,33 @@ class SkillDataset(Dataset):
 
     def __getitem__(self, idx):
         sample = self.samples[idx]
-        text       = sample["text"]
+        # 1. 获取当前数据样本
         skill_name = sample["skill_name"]        # e.g. "web_search"
-        start      = sample["start_token_idx"]
-        end        = sample["end_token_idx"]
+        # 魔改labels
+        if "text" in sample:
+            text = sample["text"]
+            start = sample["start_token_idx"]
+            end = sample["end_token_idx"]
+        else:
+            text = sample.get("full_text")
+            if text is None:
+                question = sample.get("question", "")
+                action = sample.get("action", "")
+                text = f"Task: {question}\nAction: {action}".strip()
+
+            skill_key = f"<{skill_name}>" if not skill_name.startswith("<") else skill_name
+            skill_marker = sample.get("skill_marker", skill_key)
+            # 确定 start_token_idx 和 end_token_idx 的定位逻辑)
+            spans = prepare_token_indices(text, [skill_marker], self.tokenizer)
+            if not spans:
+                raise ValueError(f"Could not locate skill marker {skill_marker} in sample: {text[:120]}")
+            start = spans[0]["start_token_idx"]
+            end = spans[0]["end_token_idx"]
 
         # Normalize skill name: strip angle brackets if present
         skill_key = f"<{skill_name}>" if not skill_name.startswith("<") else skill_name
         skill_id  = self.skill_dict[skill_key]
-
+        # 2. 分词：把文本变成一维的 token ID 张量
         enc = self.tokenizer(
             text,
             return_tensors="pt",
@@ -64,13 +82,23 @@ class SkillDataset(Dataset):
             max_length=self.max_length,
         )
         input_ids = enc["input_ids"].squeeze(0)   # (T,)
+        # 3. 标签克隆：原语言模型的标准做法，用 input_ids 作为预测的 ground truth
         labels    = input_ids.clone()
-
+    # ============ 下面是特殊的格式构造逻辑 ============
         # Mark skill position
+        # 4. 强制替换目标 ID
+        # 找到标志着技能开始的那个 token 下标 (start)
         if start < len(labels):
+            # 不让它预测普通的单词，而是强行把它要预测的 Label 
+            # 改成“词表大小 + 这个技能特有的映射 ID”
             labels[start] = self.vocab_size + skill_id
         # Mask the rest of the skill span
+        
+        # 5. 屏蔽占位的无用 Token
+        # 比如 "<web_search>" 拆成了 3 个 token (start, start+1, start+2)
+        # start 已经变成了特殊的模型扩展 ID，剩下的几个 token 就没用了
         for i in range(start + 1, min(end, len(labels))):
+            # -100 在 PyTorch CrossEntropyLoss 里代表 ignore_index（不计算梯度）
             labels[i] = -100
 
         if self.only_skilltoken:
@@ -81,6 +109,7 @@ class SkillDataset(Dataset):
         return {
             "input_ids": input_ids.unsqueeze(0),   # (1, T)
             "labels":    labels.unsqueeze(0),       # (1, T)
+            "skill_positions": {start: skill_id},
         }
 
 

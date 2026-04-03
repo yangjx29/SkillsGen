@@ -36,6 +36,8 @@ import time
 import base64
 import hashlib
 import argparse
+import tarfile
+import shutil
 import requests
 import subprocess
 from pathlib import Path
@@ -153,6 +155,8 @@ class GitHubClient:
     BASE = "https://api.github.com"
 
     def __init__(self, token: Optional[str] = None):
+        self.token = token
+        self.rate_limited = False
         self.session = requests.Session()
         self.session.headers.update({
             "Accept": "application/vnd.github+json",
@@ -166,6 +170,7 @@ class GitHubClient:
             try:
                 r = self.session.get(url, params=params, timeout=20)
                 if r.status_code == 403:
+                    self.rate_limited = True
                     reset = int(r.headers.get("X-RateLimit-Reset", time.time() + 60))
                     wait = max(reset - time.time() + 2, 5)
                     print(f"  Rate limited. Waiting {wait:.0f}s...")
@@ -232,6 +237,149 @@ class GitHubClient:
 
 
 # ---------------------------------------------------------------------------
+# Local git clone helpers
+# ---------------------------------------------------------------------------
+
+def ensure_repo_snapshot(owner: str, repo: str, cache_dir: str) -> Optional[Path]:
+    cache_root = Path(cache_dir)
+    repo_dir = cache_root / f"{owner}__{repo}"
+    tmp_dir = cache_root / f".tmp_{owner}__{repo}"
+    archive_path = cache_root / f"{owner}__{repo}.tar.gz"
+    cache_root.mkdir(parents=True, exist_ok=True)
+
+    if repo_dir.exists() and any(repo_dir.iterdir()):
+        return repo_dir
+
+    branches = ["main", "master"]
+    for branch in branches:
+        url = f"https://codeload.github.com/{owner}/{repo}/tar.gz/refs/heads/{branch}"
+        try:
+            with requests.get(url, stream=True, timeout=60) as r:
+                if r.status_code == 404:
+                    continue
+                r.raise_for_status()
+                with open(archive_path, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+
+            if tmp_dir.exists():
+                shutil.rmtree(tmp_dir)
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+
+            with tarfile.open(archive_path, "r:gz") as tar:
+                tar.extractall(tmp_dir)
+
+            extracted_dirs = [p for p in tmp_dir.iterdir() if p.is_dir()]
+            if not extracted_dirs:
+                raise RuntimeError("archive extracted with no top-level directory")
+
+            extracted_root = extracted_dirs[0]
+            if repo_dir.exists():
+                shutil.rmtree(repo_dir)
+            shutil.move(str(extracted_root), str(repo_dir))
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            archive_path.unlink(missing_ok=True)
+            return repo_dir
+        except Exception as e:
+            print(f"  Snapshot download failed for {owner}/{repo}@{branch}: {e}")
+            archive_path.unlink(missing_ok=True)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+            continue
+
+    repo_url = f"https://github.com/{owner}/{repo}.git"
+    try:
+        if repo_dir.exists():
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "fetch", "--depth=1", "origin"],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            subprocess.run(
+                ["git", "-C", str(repo_dir), "reset", "--hard", "origin/HEAD"],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+        else:
+            subprocess.run(
+                ["git", "clone", "--filter=blob:none", "--depth=1", repo_url, str(repo_dir)],
+                check=True,
+                capture_output=True,
+                timeout=240,
+            )
+        return repo_dir
+    except Exception as e:
+        print(f"  Failed to snapshot/clone {owner}/{repo}: {e}")
+        return None
+
+
+def iter_local_markdown_files(repo_dir: Path) -> Iterator[Path]:
+    for path in repo_dir.rglob("*.md"):
+        yield path
+
+
+def select_registry_skill_files(repo_dir: Path, max_candidates: Optional[int] = None) -> List[Path]:
+    skills_root = repo_dir / "skills"
+    if not skills_root.exists():
+        return []
+
+    category_groups = {}
+    for category_dir in sorted(p for p in skills_root.iterdir() if p.is_dir()):
+        files = sorted(category_dir.rglob("SKILL.md")) + sorted(category_dir.rglob("skill.md"))
+        if files:
+            category_groups[category_dir.name] = files
+
+    selected = []
+    pointers = {cat: 0 for cat in category_groups}
+    active = True
+    while active and (max_candidates is None or len(selected) < max_candidates):
+        active = False
+        for cat in sorted(category_groups):
+            idx = pointers[cat]
+            files = category_groups[cat]
+            if idx >= len(files):
+                continue
+            selected.append(files[idx])
+            pointers[cat] += 1
+            active = True
+            if max_candidates is not None and len(selected) >= max_candidates:
+                break
+    return selected
+
+
+def quality_filter(skills: List[Dict], min_body_chars: int = 120, min_desc_chars: int = 12) -> List[Dict]:
+    filtered = []
+    removed = Counter()
+    banned_names = {"skill", "unknown_skill", "readme", "index"}
+
+    for skill in skills:
+        name = skill.get("name", "").strip().lower()
+        desc = skill.get("description", "").strip()
+        body = skill.get("body", "").strip()
+
+        if not name or name in banned_names:
+            removed["bad_name"] += 1
+            continue
+        if len(body) < min_body_chars:
+            removed["short_body"] += 1
+            continue
+        if body.lower().startswith("<!doctype html"):
+            removed["html_body"] += 1
+            continue
+        if len(desc) < min_desc_chars:
+            removed["short_description"] += 1
+            continue
+
+        filtered.append(skill)
+
+    if removed:
+        print(f"Quality filter removed: {dict(removed)}")
+    return filtered
+
+
+# ---------------------------------------------------------------------------
 # Source 1: Claude Skill Registry (primary source from SkillRouter paper)
 # ---------------------------------------------------------------------------
 
@@ -244,16 +392,60 @@ SKILL_REGISTRY_REPOS = [
     ("benchflow-ai", "skillsbench"),
 ]
 
-def crawl_skill_registry(client: GitHubClient) -> List[Dict]:
+def crawl_skill_registry(
+    client: GitHubClient,
+    cache_dir: Optional[str] = None,
+    prefer_git_clone: bool = False,
+    max_candidates: Optional[int] = None,
+) -> List[Dict]:
     """Crawl Claude Skill Registry — SkillRouter's primary data source."""
     skills = []
     for owner, repo in SKILL_REGISTRY_REPOS:
         print(f"  Trying skill registry: {owner}/{repo}")
+        use_git_clone = bool(cache_dir) and (prefer_git_clone or not client.token or client.rate_limited)
+        repo_dir = ensure_repo_snapshot(owner, repo, cache_dir) if use_git_clone else None
+
+        if use_git_clone and repo_dir is None:
+            continue
+
+        if repo_dir is not None:
+            md_files = select_registry_skill_files(repo_dir, max_candidates=max_candidates)
+            print(f"    Found {len(md_files)} local skill .md files in {owner}/{repo}")
+
+            for md_path in md_files:
+                rel_path = md_path.relative_to(repo_dir)
+                content = md_path.read_text(encoding="utf-8", errors="replace")
+                if not content or len(content) < 50:
+                    continue
+
+                name_hint = md_path.stem.lower()
+                if name_hint in ("skill", "readme", "index"):
+                    name_hint = md_path.parent.name.lower()
+
+                parsed = parse_skill_md(content, name_hint=name_hint)
+                if not parsed["description"] and not parsed["body"]:
+                    continue
+
+                skill_id = f"registry:{owner}/{repo}:{parsed['name']}"
+                skills.append({
+                    "id":          skill_id,
+                    "name":        parsed["name"],
+                    "description": parsed["description"],
+                    "body":        parsed["body"],
+                    "category":    infer_category(parsed["name"], parsed["description"], parsed["body"]),
+                    "source":      "skillregistry",
+                    "url":         f"https://github.com/{owner}/{repo}/blob/main/{rel_path.as_posix()}",
+                })
+                if max_candidates is not None and len(skills) >= max_candidates:
+                    break
+            if max_candidates is not None and len(skills) >= max_candidates:
+                break
+            continue
+
         tree = client.get_tree(owner, repo)
         if not tree:
             continue
 
-        # Find all .md files in skills/ directories or named SKILL.md
         md_files = [
             f for f in tree
             if f.get("type") == "blob"
@@ -271,7 +463,6 @@ def crawl_skill_registry(client: GitHubClient) -> List[Dict]:
             if not content or len(content) < 50:
                 continue
 
-            # Extract name hint from file path
             name_hint = Path(file_info["path"]).stem.lower()
             if name_hint in ("skill", "readme", "index"):
                 name_hint = Path(file_info["path"]).parent.name.lower()
@@ -291,6 +482,11 @@ def crawl_skill_registry(client: GitHubClient) -> List[Dict]:
                 "url":         f"https://github.com/{owner}/{repo}/blob/main/{file_info['path']}",
             })
             time.sleep(0.1)
+            if max_candidates is not None and len(skills) >= max_candidates:
+                break
+
+        if max_candidates is not None and len(skills) >= max_candidates:
+            break
 
     print(f"  Skill registry total: {len(skills)} skills")
     return skills
@@ -300,10 +496,19 @@ def crawl_skill_registry(client: GitHubClient) -> List[Dict]:
 # Source 2: SkillsBench repository
 # ---------------------------------------------------------------------------
 
-def crawl_skillsbench(client: GitHubClient, repo_dir: Optional[str] = None) -> List[Dict]:
+def crawl_skillsbench(
+    client: GitHubClient,
+    repo_dir: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+) -> List[Dict]:
     """Crawl SkillsBench tasks/*/skills/SKILL.md files."""
     skills = []
     owner, repo = "benchflow-ai", "skillsbench"
+
+    if repo_dir is None and cache_dir:
+        cloned_dir = ensure_repo_snapshot(owner, repo, cache_dir)
+        if cloned_dir is not None:
+            repo_dir = str(cloned_dir)
 
     if repo_dir and Path(repo_dir).exists():
         # Use local clone
@@ -495,6 +700,12 @@ def main():
     parser.add_argument("--github_token",  default=os.environ.get("GITHUB_TOKEN"))
     parser.add_argument("--skillsbench_dir", default=None,
                         help="Local clone of SkillsBench repo (optional)")
+    parser.add_argument("--repo_cache_dir", default="data/.repo_cache",
+                        help="Local cache dir for git-cloned repos used to bypass GitHub API limits.")
+    parser.add_argument("--prefer_git_clone", action="store_true",
+                        help="Prefer git clone over GitHub API for curated repos.")
+    parser.add_argument("--include_code_search", action="store_true",
+                        help="Include GitHub code search results. Recommended only with a GitHub token.")
     parser.add_argument("--resume",        action="store_true")
     args = parser.parse_args()
 
@@ -526,26 +737,39 @@ def main():
 
     # ── Source 1: Claude Skill Registry ───────────────────────────────────────
     print("\n=== Source 1: Claude Skill Registry ===")
-    registry_skills = crawl_skill_registry(client)
+    registry_skills = crawl_skill_registry(
+        client,
+        cache_dir=args.repo_cache_dir,
+        prefer_git_clone=args.prefer_git_clone,
+        max_candidates=max(2000, min(args.max_skills * 2, 50000)),
+    )
     n = add_skills(registry_skills)
     print(f"Added {n} skills from registry. Total: {len(all_skills)}")
 
     # ── Source 2: SkillsBench ─────────────────────────────────────────────────
     print("\n=== Source 2: SkillsBench ===")
-    bench_skills = crawl_skillsbench(client, repo_dir=args.skillsbench_dir)
+    bench_skills = crawl_skillsbench(
+        client,
+        repo_dir=args.skillsbench_dir,
+        cache_dir=args.repo_cache_dir,
+    )
     n = add_skills(bench_skills)
     print(f"Added {n} skills from SkillsBench. Total: {len(all_skills)}")
 
     # ── Source 3: GitHub SKILL.md search ──────────────────────────────────────
-    if len(all_skills) < args.max_skills:
+    if len(all_skills) < args.max_skills and (args.include_code_search or args.github_token):
         print("\n=== Source 3: GitHub SKILL.md search ===")
         github_skills = crawl_github_skill_files(client, max_per_query=300)
         n = add_skills(github_skills)
         print(f"Added {n} skills from GitHub. Total: {len(all_skills)}")
+    elif len(all_skills) < args.max_skills:
+        print("\n=== Source 3: GitHub SKILL.md search skipped ===")
+        print("  Skipping code search because no GitHub token is available.")
 
     # Deduplicate and write
     all_skills = deduplicate(all_skills)
-    print(f"\nTotal unique skills after dedup: {len(all_skills)}")
+    all_skills = quality_filter(all_skills)
+    print(f"\nTotal unique high-quality skills after dedup/filter: {len(all_skills)}")
 
     with open(args.out_file, "w") as f:
         for s in all_skills:

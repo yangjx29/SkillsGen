@@ -32,7 +32,7 @@ Usage:
 
     python data/generate_questions.py \
         --skills_file data/raw_skills.jsonl \
-        --out_file    data/train_pairs.jsonl \
+        --out_file    data/train_questions.jsonl \
         --target_pairs 40000 \
         --api_base   http://localhost:8001/v1
 """
@@ -269,11 +269,14 @@ def build_pairs_from_skill(skill: Dict, generator: QueryGenerator,
         pairs.append({
             "query":       q,
             "skill_name":  skill["name"],
+            "skill_key":   f"<{skill['name']}>",
             "skill_id":    skill["id"],
             "category":    skill.get("category", "general"),
+            "description": skill.get("description", ""),
             "is_negative": False,
             "neg_type":    None,
             "source":      skill.get("source", "unknown"),
+            "url":         skill.get("url"),
         })
 
     # Hard negatives
@@ -282,11 +285,14 @@ def build_pairs_from_skill(skill: Dict, generator: QueryGenerator,
         pairs.append({
             "query":       neg["query"],
             "skill_name":  skill["name"],   # ground-truth skill this was generated for
+            "skill_key":   f"<{skill['name']}>",
             "skill_id":    skill["id"],
             "category":    skill.get("category", "general"),
+            "description": skill.get("description", ""),
             "is_negative": True,
             "neg_type":    neg["neg_type"],
             "source":      skill.get("source", "unknown"),
+            "url":         skill.get("url"),
         })
 
     return pairs
@@ -306,7 +312,7 @@ def deduplicate_queries(pairs: List[Dict]) -> List[Dict]:
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--skills_file",    default="data/raw_skills.jsonl")
-    parser.add_argument("--out_file",       default="data/train_pairs.jsonl")
+    parser.add_argument("--out_file",       default="data/train_questions.jsonl")
     parser.add_argument("--target_pairs",   type=int, default=40000)
     parser.add_argument("--model",          default="qwen3-32b")
     parser.add_argument("--api_base",       default="http://localhost:8001/v1")

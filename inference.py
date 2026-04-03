@@ -35,6 +35,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model",       default="gpt2")
     parser.add_argument("--data_dir",    default="data/synthetic")
+    parser.add_argument("--skill_dict_file", default=None,
+                        help="Optional skill_dict JSON path. Defaults to data_dir/skill_dict.json.")
     parser.add_argument("--load_path",   default=None, help="Path to skill_embed checkpoint")
     parser.add_argument("--split",       default="test", choices=["train", "test"])
     parser.add_argument("--skill_bias",  type=float, default=0.0)
@@ -48,7 +50,8 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
 
     # Load skill dict
-    skill_dict = json.load(open(os.path.join(args.data_dir, "skill_dict.json")))
+    skill_dict_path = args.skill_dict_file or os.path.join(args.data_dir, "skill_dict.json")
+    skill_dict = json.load(open(skill_dict_path))
     skill_list = list(skill_dict.keys())
 
     # Load model
@@ -82,7 +85,9 @@ def main():
             text = sample.get("text", "")
             prompt = text.split("\nAction:")[0] + "\nAction:" if "\nAction:" in text else text
 
-        gt_skill = f"<{sample['skill_name']}>" if "skill_name" in sample else sample.get("skill_key", "")
+        gt_skill = sample.get("skill_key") or (
+            f"<{sample['skill_name']}>" if "skill_name" in sample else ""
+        )
 
         output = model.generate(
             prompt,
