@@ -97,40 +97,68 @@ def parse_skill_md(content: str, name_hint: str = "") -> Dict:
     """
     Parse a SKILL.md file into {name, description, body}.
 
-    SkillsBench format:
-      # Skill Name
-      Brief description on first paragraph.
-      ## Instructions / Usage / ...
-      Full body content.
+    Handles two formats:
+    1. YAML frontmatter (--- delimited) with name/description/category fields
+    2. SkillsBench format:
+         # Skill Name
+         Brief description on first paragraph.
 
     Returns dict with name, description, body.
     """
-    lines = content.strip().split("\n")
+    raw = content.strip()
+    fm_name = ""
+    fm_desc = ""
+    fm_category = ""
 
-    # Extract name from first heading or file name hint
-    name = name_hint
+    # --- Parse optional YAML frontmatter ---
+    if raw.startswith("---"):
+        parts = raw.split("---", 2)  # ['', yaml_block, rest]
+        if len(parts) >= 3:
+            yaml_block = parts[1]
+            raw = parts[2].strip()
+            for line in yaml_block.strip().split("\n"):
+                m = re.match(r'^(\w[\w\-]*):\s*(.*)', line)
+                if m:
+                    key, val = m.group(1).strip().lower(), m.group(2).strip()
+                    if key == "name":
+                        fm_name = val
+                    elif key == "description":
+                        fm_desc = val
+                    elif key == "category":
+                        fm_category = val
+
+    lines = raw.split("\n")
+
+    # Extract name from first heading or frontmatter or file name hint
+    name = fm_name or name_hint
     start_idx = 0
     if lines and lines[0].startswith("#"):
-        name = re.sub(r'^#+\s*', '', lines[0]).strip()
-        name = re.sub(r'[^\w\s\-]', '', name).strip()
-        name = re.sub(r'\s+', '_', name).lower()[:60]
+        heading_name = re.sub(r'^#+\s*', '', lines[0]).strip()
+        heading_name = re.sub(r'[^\w\s\-]', '', heading_name).strip()
+        heading_name = re.sub(r'\s+', '_', heading_name).lower()[:60]
+        if not name:
+            name = heading_name
         start_idx = 1
 
     if not name:
         name = name_hint or "unknown_skill"
+    # Normalize name
+    name = re.sub(r'[^\w\s\-]', '', name).strip()
+    name = re.sub(r'\s+', '_', name).lower()[:60]
 
-    # First non-empty paragraph after the heading = description
-    description = ""
+    # Description: prefer frontmatter, then first paragraph
+    description = fm_desc
     body_start = start_idx
-    for i, line in enumerate(lines[start_idx:], start=start_idx):
-        stripped = line.strip()
-        if stripped and not stripped.startswith("#"):
-            description = stripped[:300]
-            body_start = start_idx
-            break
-        elif stripped.startswith("#"):
-            body_start = i
-            break
+    if not description:
+        for i, line in enumerate(lines[start_idx:], start=start_idx):
+            stripped = line.strip()
+            if stripped and not stripped.startswith("#"):
+                description = stripped[:300]
+                body_start = start_idx
+                break
+            elif stripped.startswith("#"):
+                body_start = i
+                break
 
     # Everything from body_start onward = body
     body = "\n".join(lines[body_start:]).strip()

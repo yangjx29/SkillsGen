@@ -1,2 +1,8 @@
 data/.repo_cache
 data/skillsbench/
+data/*.json
+data/*.jsonl
+data/*/*.json
+data/*/*.jsonl
+outputs/*.jsonl
+outputs/*.json

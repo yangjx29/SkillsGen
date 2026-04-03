@@ -44,18 +44,18 @@ SkillLM
 
 ### 关键方法
 
-**`_build_inputs_embeds(input_ids, skill_positions)`**  
+**`_build_inputs_embeds(input_ids, skill_positions)`**
 在 skill 位置用 `skill_embed.weight[skill_id]` 替换普通 token embedding，保证梯度通路在训练时正确流过 skill_embed。
 
-**`get_loss(batch)`**  
+**`get_loss(batch)`**
 - 用 `inputs_embeds` 而非 `input_ids` 做 forward（训练/推理一致）
 - labels 中 skill 位置的 target = `vocab_size + skill_id`
 - 对 extended logits (V+K) 做 cross-entropy
 
-**`generate(prompt)`**  
-逐步自回归：  
-1. 预测到普通 token → 拼入 word embedding，继续  
-2. 预测到 skill token (`next_id >= vocab_size`) → 记录 skill_name，注入 `skill_embed.weight[skill_id]`，**继续生成**（不中断）  
+**`generate(prompt)`**
+逐步自回归：
+1. 预测到普通 token → 拼入 word embedding，继续
+2. 预测到 skill token (`next_id >= vocab_size`) → 记录 skill_name，注入 `skill_embed.weight[skill_id]`，**继续生成**（不中断）
 3. 支持 `stop_after_first_skill=True` 用于分类评估
 
 ### 梯度流
@@ -65,219 +65,113 @@ SkillLM
 
 ---
 
-## 四、数据 Pipeline（已整理为可复现流程）
+## 四、数据 Pipeline
 
-当前正式数据链路分成 4 个阶段：
+### 4.1 数据链路总览
 
-1. `data/raw_skills.jsonl`：原始 Skill 库  
-2. `data/train_questions_dedup.jsonl`：query-skill 训练对  
-3. `data/processed/{train,val,test}.jsonl`：正式训练/验证/测试集  
-4. `data/skillsbench/`：额外 benchmark 测试集
+```
+Step 1: crawl_github_skills.py
+  GitHub repo cache (224K SKILL.md) → data/raw_skills.jsonl (459 skills)
 
-### 第一步：爬取 Skill 库（`data/crawl_github_skills.py`）
+Step 2: generate_questions.py
+  raw_skills.jsonl + Qwen3-VL-32B vLLM → data/train_questions_dedup.jsonl (3,000 pairs)
+
+Step 3: build_datasets.py
+  train_questions_dedup.jsonl → data/processed/{train,val,test}.jsonl + skill_dict.json
+```
+
+### 4.2 第一步：爬取 Skill 库（`data/crawl_github_skills.py`）
 
 来源：
-1. Claude Skill Registry / 社区 skill registry
+1. Claude Skill Registry (`majiayu000/claude-skill-registry`)，包含 224K+ SKILL.md 文件
 2. SkillsBench 仓库内 `SKILL.md`
 3. GitHub code search（`SKILL.md` / skill README）
 
+**关键设计**：
+- 支持 YAML frontmatter 解析（`---` 分隔的 name/description/category 字段）
+- 多级质量过滤（`min_body_chars=120`, `min_desc_chars=12`，去除 HTML/空白/无名 skill）
+- 基于关键词的自动类别推断（50+ 类别规则）
+
 输出文件：`data/raw_skills.jsonl`
 
-每条 Skill 的正式格式：
+每条 Skill 的格式：
 ```json
 {
-  "id": "github:owner/repo:web_search",
-  "name": "web_search",
-  "description": "Search the web for up-to-date information on a topic.",
-  "body": "# Web Search\n\n## Instructions\n...",
-  "category": "web_search",
-  "source": "github",
-  "url": "https://github.com/owner/repo/blob/main/SKILL.md"
+  "id": "registry:majiayu000/claude-skill-registry:skill-creator",
+  "name": "skill-creator",
+  "description": "Guide for creating effective skills...",
+  "body": "# Skill Creator\n\nThis skill provides guidance...",
+  "category": "general",
+  "source": "skillregistry",
+  "url": "https://github.com/majiayu000/claude-skill-registry/blob/main/skills/..."
 }
 ```
 
-执行命令：
-```bash
-python data/crawl_github_skills.py \
-    --out_file data/raw_skills.jsonl \
-    --max_skills 80000 \
-    --github_token "$GITHUB_TOKEN" \
-    --resume
-```
+### 4.3 第二步：反向生成 query-skill 对（`data/generate_questions.py`）
 
-### 第二步：反向生成 query-skill 对（`data/generate_questions.py`）
-
-使用 **Qwen3-32B + vLLM**，对每个 Skill 反向生成：
+使用 OpenAI-compatible vLLM 服务（Qwen3-VL-32B-Instruct），对每个 Skill 反向生成：
 - 5 个正例 query
-- 3 类 hard negative query
+- 3 类 hard negative query（`same_domain_different_problem`, `same_tech_different_use`, `over_generalized`）
 
-原始输出：`data/train_questions.jsonl`  
-去重输出：`data/train_questions_dedup.jsonl`
+**关键设计**：
+- `extra_body` 参数兼容处理：自动检测 vLLM 是否支持 `enable_thinking` 参数，不支持时自动降级
+- trigram Jaccard 相似度过滤假负例
+- MD5 hash 去重
 
-正式格式：
-```json
-{
-  "query": "Find the latest guidance on migrating a PostgreSQL database with minimal downtime.",
-  "skill_name": "database_migration",
-  "skill_key": "<database_migration>",
-  "skill_id": "github:owner/repo:database_migration",
-  "category": "database",
-  "description": "Plan and execute relational database migrations safely.",
-  "is_negative": false,
-  "neg_type": null,
-  "source": "github",
-  "url": "https://github.com/owner/repo/blob/main/SKILL.md"
-}
-```
+输出：`data/train_questions_dedup.jsonl`
 
-vLLM 启动命令：
-```bash
-CUDA_VISIBLE_DEVICES=0,1 python -m vllm.entrypoints.openai.api_server \
-    --model /home/Dataset/Models/Qwen/Qwen3-32B \
-    --tensor-parallel-size 2 \
-    --port 8001 \
-    --served-model-name qwen3-32b \
-    --max-model-len 4096
-```
+### 4.4 第三步：构造正式数据集（`data/build_datasets.py`）
 
-生成命令：
-```bash
-python data/generate_questions.py \
-    --skills_file data/raw_skills.jsonl \
-    --out_file data/train_questions.jsonl \
-    --target_pairs 40000 \
-    --model qwen3-32b \
-    --api_base http://localhost:8001/v1 \
-    --n_workers 16 \
-    --resume
-```
+将 query-skill 对转成正式训练格式，补齐 downstream supervision 字段（`skill_marker`, `action`, `answer`, `full_text`）。
 
-### 第三步：构造正式 train / val / test（`data/build_datasets.py`）
+按 `skill_key` 做分层切分（stratified split），保证每个 skill 的样本在 train/val/test 中出现。
 
-`data/train_questions_dedup.jsonl` 还只是 query-skill 对，不够直接用于“skill 使用表现”训练。  
-`data/build_datasets.py` 会把它转成正式训练格式，并补齐 downstream supervision 字段：
-
-- `skill_marker`
-- `action`
-- `answer`
-- `full_text`
-
-正式输出文件：
-- `data/processed/train.jsonl`
-- `data/processed/val.jsonl`
-- `data/processed/test.jsonl`
-- `data/processed/skill_dict.json`
-- `data/processed/skill_metadata.jsonl`
-- `data/processed/stats.json`
-
-正式训练样本格式：
-```json
-{
-  "query": "Find the latest guidance on migrating a PostgreSQL database with minimal downtime.",
-  "skill_name": "database_migration",
-  "skill_key": "<database_migration>",
-  "skill_id": "github:owner/repo:database_migration",
-  "skill_index": 17,
-  "skill_marker": "[SKILL]",
-  "category": "database",
-  "source": "github",
-  "description": "Plan and execute relational database migrations safely.",
-  "action": "I will inspect the migration constraints, identify the least disruptive migration path, and stage the rollout carefully.",
-  "answer": "Then I will provide a migration plan that minimizes downtime and highlights the main operational risks.",
-  "full_text": "Task: ...\nAction: [SKILL]\nAssistant: ...",
-  "is_negative": false
-}
-```
-
-关键设计：
-- `skill_marker` 统一使用通用占位符 `[SKILL]`
-- 真实 skill 身份应由 injected skill embedding 决定，而不是靠 `full_text` 中的字面 skill 名
-- 这样可以更直接优化“用了 skill 后，后续生成是否更好”
-
-执行命令：
-```bash
-python data/build_datasets.py \
-    --pairs_files data/train_questions_dedup.jsonl \
-    --skills_files data/raw_skills.jsonl \
-    --out_dir data/processed
-```
-
-### 第四步：SkillsBench benchmark（`data/prepare_skillsbench.py`）
-
-这一步不参与正式训练集切分，只用于额外 benchmark。
-
-输出目录：
-- `data/skillsbench/test.jsonl`
-- `data/skillsbench/skill_dict.json`
-- `data/skillsbench/domain_skill_dict.json`
-
-执行命令：
-```bash
-python data/prepare_skillsbench.py --out_dir data/skillsbench
-```
-
-### 一键执行数据构建
-
-如果只想把正式数据准备好，不训练模型，直接运行：
-```bash
-bash scripts/prepare_datasets.sh
-```
-
-它会依次执行：
-1. `prepare_skillsbench.py`
-2. `crawl_github_skills.py`
-3. 启动 vLLM
-4. `generate_questions.py`
-5. `build_datasets.py`
+输出：
+- `data/processed/train.jsonl`, `val.jsonl`, `test.jsonl`
+- `data/processed/train_negatives.jsonl`, `val_negatives.jsonl`, `test_negatives.jsonl`
+- `data/processed/skill_dict.json`, `skill_metadata.jsonl`, `stats.json`
 
 ---
 
 ## 五、训练策略（`train_rl.py`）
 
-当前训练分三种监督目标：
+### 监督目标
 
-1. `selection`
-   只训练 prompt 末尾的 special skill token 预测。
-2. `sequence`
-   只训练 skill 注入后续 token 的生成表现。
-3. `mixed`
-   同时优化 selection + sequence。
-
-默认建议：
-- Phase 1 用 `mixed`
-- Phase 2 再做 RL 微调
+| 模式 | 描述 |
+|------|------|
+| `selection` | 只训练 prompt 末尾的 special skill token 预测 |
+| `sequence` | 只训练 skill 注入后续 token 的生成表现 |
+| `mixed` | 同时优化 selection + sequence |
 
 ### Phase 1 — 监督预训练
 
-当前推荐命令：
 ```bash
 python train_rl.py \
-    --model /home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct \
+    --model <base_model_path> \
     --phase supervised \
     --train_file data/processed/train.jsonl \
     --val_file data/processed/val.jsonl \
+    --skill_dict_file data/processed/skill_dict.json \
+    --num_epochs_supervised 10 \
+    --lr 1e-3 --log_every 50 \
     --save_dir checkpoints/qwen3b \
-    --supervised_objective mixed \
-    --allow_skill_context_gradient
+    --supervised_objective selection
 ```
-
-说明：
-- `selection` 让模型学会选择正确 special token
-- `sequence` / `mixed` 让 injected skill embedding 被后续 token loss 更新
-- `allow_skill_context_gradient` 打开后，后续 token loss 可以回流到 skill embedding
 
 ### Phase 2 — RL 微调（REINFORCE）
 
 ```bash
 python train_rl.py \
-    --model /home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct \
+    --model <base_model_path> \
     --phase rl \
+    --load_path checkpoints/qwen3b/phase1/best.pth \
     --train_file data/processed/train.jsonl \
     --val_file data/processed/val.jsonl \
-    --load_path checkpoints/qwen3b/phase1/best.pth \
-    --alpha 0.3 \
-    --beta 0.7 \
-    --judge_api_base http://localhost:8001/v1
+    --skill_dict_file data/processed/skill_dict.json \
+    --alpha 0.3 --beta 0.7 \
+    --num_epochs_rl 5 --lr_rl 1e-4 \
+    --save_dir checkpoints/qwen3b \
+    --supervised_objective selection
 ```
 
 联合奖励：`R = alpha * R_selection + beta * R_execution`
@@ -288,88 +182,178 @@ python train_rl.py \
 | `R_execution`（默认） | GT 与预测 skill embedding 的余弦相似度 → [0,1] |
 | `R_execution`（可选） | Qwen3-32B LLM-as-judge，0.0~1.0 |
 
-### 推理 / 评估
-
-当前主评估集是 `data/processed/test.jsonl`（与训练 skill space 完全一致）。
-
-in-domain 测试集：
-```bash
-python inference.py \
-    --model /home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct \
-    --data_dir data/processed \
-    --load_path checkpoints/qwen3b/phase2/best.pth
-```
-
-SkillsBench 目前仍保留为**额外 benchmark**，但它的 domain skill space 和训练阶段的 skill space 不天然一一对应。  
-因此当前不要直接把 `data/skillsbench/test.jsonl` 当作主测试集；若要正式评测，需要单独做 skill remapping / domain projection。
-
 ---
 
-## 六、完整可复现执行顺序
+## 六、实验记录（2026-04-03 首次端到端执行）
 
-### 方案 A：只准备正式数据
-
-```bash
-bash scripts/prepare_datasets.sh
-```
-
-执行后应得到：
-- `data/raw_skills.jsonl`
-- `data/train_questions.jsonl`
-- `data/train_questions_dedup.jsonl`
-- `data/processed/train.jsonl`
-- `data/processed/val.jsonl`
-- `data/processed/test.jsonl`
-
-### 方案 B：数据 + 训练 + RL + in-domain 测试
-
-```bash
-bash scripts/run_pipeline.sh
-```
-
-执行后应得到：
-- 数据：同上
-- checkpoint：`checkpoints/qwen3b/phase1/`, `checkpoints/qwen3b/phase2/`
-- 推理结果：`outputs/processed_test_eval.jsonl`
-
----
-
-## 七、文件结构（更新后）
-
-```
-skillsGen/
-├── model/
-│   ├── __init__.py
-│   └── skill_lm.py              # 核心模型（支持 selection / sequence / mixed）
-├── data/
-│   ├── __init__.py
-│   ├── skill_dataset.py         # full-sequence skill injection 数据集
-│   ├── crawl_github_skills.py   # Step 1: 爬取 Skill 库
-│   ├── generate_questions.py    # Step 2: 反向生成 query-skill 对
-│   ├── build_datasets.py        # Step 3: 构造正式 train/val/test
-│   ├── prepare_skillsbench.py   # SkillsBench benchmark 适配
-│   ├── generate_synthetic.py    # synthetic smoke test
-│   └── DATA_FORMATS.md          # 数据文件格式说明
-├── scripts/
-│   ├── prepare_datasets.sh      # 只准备正式数据
-│   └── run_pipeline.sh          # 数据 + 训练 + RL + 测试
-├── train.py                     # 旧的 synthetic / ToolkenGPT-style 入口
-├── train_rl.py                  # 当前主训练入口
-├── inference.py                 # 推理评估
-├── requirements.txt
-└── PROJECT_CONTEXT.md
-```
-
----
-
-## 八、环境信息
+### 6.1 实验环境
 
 | 项目 | 详情 |
 |------|------|
-| 学生模型 | `Qwen2.5-3B-Instruct`，路径：`/home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct` |
-| 教师/Judge 模型 | `Qwen3-32B`，路径：`/home/Dataset/Models/Qwen/Qwen3-32B` |
-| Python 依赖 | PyTorch / transformers / vllm / openai SDK |
-| 备注 | 数据构建阶段需要 GitHub 访问与本地 vLLM；训练阶段推荐单独 GPU 资源 |
+| 学生模型 | `Qwen2.5-3B-Instruct`（`/home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct`） |
+| 数据生成模型 | `Qwen3-VL-32B-Instruct`（vLLM，`http://localhost:9251/v1`） |
+| GPU | NVIDIA RTX PRO 6000 Blackwell Server Edition × 7（训练使用 GPU 5，~21GB 空闲） |
+| conda 环境 | `finer`（torch 2.8.0, transformers 4.57.5, openai 2.15.0） |
+| repo cache | `data/.repo_cache/`，224,512 个 SKILL.md 预缓存 |
+
+### 6.2 数据构建结果
+
+| 阶段 | 输出 | 数量 |
+|------|------|------|
+| Step 1: 爬取 Skills | `data/raw_skills.jsonl` | **459 skills**（17 类别） |
+| Step 2: 生成 Pairs | `data/train_questions_dedup.jsonl` | **3,000 pairs**（1,485 正 + 1,515 负） |
+| Step 3: 数据集切分 | `data/processed/` | train=891 / val=297 / test=297（297 skills） |
+
+**类别分布（正例 query）**：
+| 类别 | 数量 | 类别 | 数量 |
+|------|------|------|------|
+| general | 425 | file_system | 175 |
+| web_search | 125 | api_integration | 100 |
+| security | 95 | code_execution | 90 |
+| devops | 90 | ai_ml | 85 |
+| version_control | 70 | data_analysis | 55 |
+| geospatial | 55 | finance | 45 |
+| database | 30 | communication | 15 |
+| knowledge_retrieval | 15 | text_processing | 10 |
+| browser_automation | 5 | | |
+
+### 6.3 训练过程
+
+#### Phase 1 — 监督预训练
+
+- 目标：`selection`（仅训练 skill token 预测）
+- 学习率：`1e-3`，调度器：CosineAnnealingLR
+- 训练轮数：10 epochs
+- 每 epoch 耗时：~36s（~25 it/s）
+
+**验证 F1 曲线**：
+```
+Epoch  1: F1 = 0.404
+Epoch  2: F1 = 0.448
+Epoch  3: F1 = 0.576
+Epoch  4: F1 = 0.633
+Epoch  5: F1 = 0.636
+Epoch  6: F1 = 0.667
+Epoch  7: F1 = 0.684  ← best
+Epoch  8: F1 = 0.684
+Epoch  9: F1 = 0.684
+Epoch 10: F1 = 0.684
+```
+
+训练 loss 在 epoch 3 后收敛至 ~0.0，训练集 F1 达到 1.0。验证集 F1 在 epoch 7 达到 0.684 后稳定。
+
+#### Phase 2 — RL 微调
+
+- 奖励：`R = 0.3 * R_sel + 0.7 * R_exec`（embedding proxy reward）
+- 学习率：`1e-4`
+- 训练轮数：5 epochs
+- 每 epoch 耗时：~64s（~14 it/s）
+
+**验证准确率曲线**：
+```
+RL Epoch 1: Accuracy = 0.640  ← best
+RL Epoch 2: Accuracy = 0.596
+RL Epoch 3: Accuracy = 0.620
+RL Epoch 4: Accuracy = 0.586
+RL Epoch 5: Accuracy = 0.613
+```
+
+RL 阶段训练 reward 接近 1.0（在训练集上几乎完美），但验证集上未能超越 Phase 1。
+
+### 6.4 评估结果
+
+在 test split（297 examples，每 skill 1 个测试样本）上的 **skill selection accuracy**：
+
+| 模型 | 准确率 | 正确数/总数 |
+|------|--------|-----------|
+| **Zero-shot**（无 skill embedding） | **0.0%** | 0/297 |
+| **Phase 1**（监督预训练） | **69.0%** | 205/297 |
+| **Phase 2**（RL 微调） | **66.3%** | 197/297 |
+
+### 6.5 结果分析
+
+1. **Zero-shot → Phase 1**：从 0% 到 69%，验证了 skill embedding 路由方案的有效性。zero-shot 模型在 297 个 skill 中完全无法选择，因为没有训练过的 skill embedding 层提供的信息纯粹是噪声。
+
+2. **Phase 1 → Phase 2**：RL 微调未带来提升（66.3% vs 69.0%），可能原因：
+   - 监督阶段已将训练集 loss 压至 0，embedding 已充分分离
+   - embedding proxy reward（余弦相似度）缺乏比 CE loss 更丰富的信号
+   - RL 的探索（从 softmax 采样 skill）可能轻微扰动已收敛的 embedding 空间
+   - 5 epoch RL 训练可能不足以稳定（accuracy 在 0.586~0.640 间波动）
+
+3. **错误分析**：失败案例集中在语义高度相似的 skill 对，如 `accessibility-auditing` vs `accessibility-auditor` vs `a11y-checker`。这类 skill 的 query 在语义空间中几乎重叠，模型难以区分。
+
+### 6.6 代码修改记录
+
+本次实验需要的代码修改（2 处）：
+
+1. **`data/crawl_github_skills.py` — `parse_skill_md()` 函数**
+   新增 YAML frontmatter 解析。原函数不识别 `---` 分隔的 YAML 头部，导致大量 skill 的 `description` 字段过短被质量过滤淘汰（500 → 11）。修复后提取到 459 个高质量 skill。
+
+2. **`data/generate_questions.py` — `QueryGenerator._call()` 方法**
+   新增 `extra_body` 参数兼容处理。Qwen3-VL-32B-Instruct 的 vLLM 服务可能不支持 `chat_template_kwargs` 中的 `enable_thinking` 参数。改为类级 flag + try/except 降级方案。
+
+---
+
+## 七、Checkpoint 与产出物
+
+```
+checkpoints/qwen3b/
+├── phase1/
+│   ├── best.pth                    # F1=0.684 (epoch 7)
+│   ├── epoch_1_f1=0.404.pth
+│   ├── epoch_2_f1=0.448.pth
+│   ├── ...
+│   └── epoch_10_f1=0.684.pth
+└── phase2/
+    ├── best.pth                    # acc=0.640 (epoch 1)
+    ├── epoch_1_acc=0.640.pth
+    ├── ...
+    └── epoch_5_acc=0.613.pth
+
+outputs/
+├── zeroshot.jsonl                  # 0/297 = 0.0%
+├── phase1.jsonl                    # 205/297 = 69.0%
+└── phase2.jsonl                    # 197/297 = 66.3%
+```
+
+---
+
+## 八、文件结构
+
+```
+SkillsGen/
+├── model/
+│   ├── __init__.py
+│   └── skill_lm.py              # 核心模型（embedding 注入 + 扩展词表）
+├── data/
+│   ├── crawl_github_skills.py   # Step 1: 爬取 Skill 库
+│   ├── generate_questions.py    # Step 2: 反向生成 query-skill 对
+│   ├── build_datasets.py        # Step 3: 构造 train/val/test
+│   ├── skill_dataset.py         # full-sequence skill injection 数据集
+│   ├── prepare_skillsbench.py   # SkillsBench benchmark 适配
+│   ├── generate_synthetic.py    # synthetic smoke test
+│   ├── raw_skills.jsonl         # 459 skills
+│   ├── train_questions_dedup.jsonl  # 3,000 pairs
+│   ├── processed/               # 正式训练/验证/测试集
+│   │   ├── train.jsonl (891)
+│   │   ├── val.jsonl (297)
+│   │   ├── test.jsonl (297)
+│   │   ├── skill_dict.json (297 skills)
+│   │   ├── skill_metadata.jsonl
+│   │   └── stats.json
+│   └── .repo_cache/             # GitHub 仓库缓存 (224K SKILL.md)
+├── scripts/
+│   ├── prepare_datasets.sh      # 只准备正式数据
+│   └── run_pipeline.sh          # 数据 + 训练 + RL + 测试
+├── train.py                     # 旧的 synthetic 入口
+├── train_rl.py                  # 当前主训练入口
+├── inference.py                 # 推理评估
+├── checkpoints/                 # 训练产出
+├── outputs/                     # 评估结果
+├── requirements.txt
+├── README.md
+└── PROJECT_CONTEXT.md
+```
 
 ---
 
@@ -377,43 +361,99 @@ skillsGen/
 
 - [x] 核心模型重构完成（embedding 注入 + 训推一致）
 - [x] `selection / sequence / mixed` 三种监督目标已接通
-- [x] `allow_skill_context_gradient` 已支持，后续 token loss 可更新 skill embedding
-- [x] `data/raw_skills.jsonl` 构建脚本完成
-- [x] `data/train_questions_dedup.jsonl` 构建脚本完成
-- [x] `data/processed/train|val|test.jsonl` 构建脚本完成
-- [x] synthetic 数据 smoke test 通过（selection loss / sequence loss / mixed loss 均能计算）
-- [ ] 真实 `raw_skills.jsonl` —— **尚未实际执行**
-- [ ] 真实 `train_questions_dedup.jsonl` —— **尚未实际执行**
-- [ ] 真实 `data/processed/train|val|test.jsonl` —— **尚未实际执行**
-- [ ] 正式监督训练 —— **尚未实际执行**
-- [ ] RL 微调 —— **尚未实际执行**
+- [x] `allow_skill_context_gradient` 已支持
+- [x] 数据构建脚本完成并验证
+- [x] **真实 Skills 爬取** — 459 skills, 17 categories
+- [x] **真实 Query-Skill 对生成** — 3,000 pairs
+- [x] **数据集切分** — train=891 / val=297 / test=297
+- [x] **Phase 1 监督训练** — best F1 = 0.684
+- [x] **Phase 2 RL 微调** — best acc = 0.640
+- [x] **三组对比评估** — zero-shot 0% / Phase1 69.0% / Phase2 66.3%
 
-### 当前结论
+### 未来改进方向
 
-代码层面，正式数据构建逻辑已经完成。  
-想得到真正可训练的正式数据，只需要在具备：
-- GitHub 访问
-- 本地 Qwen3-32B vLLM 服务
+1. **扩大 Skill 规模**：当前仅用 459 skills。可从 224K 缓存中提取更多（需改进类别推断和去重逻辑）
+2. **增加训练数据**：当前每 skill 仅 ~3 个正例 query。增加到 10-20 个可能显著提升泛化能力
+3. **RL 改进**：引入 LLM-as-judge reward（而非 embedding proxy）、增大 RL epoch 数、调节 entropy bonus
+4. **Sequence 训练**：当前仅用 `selection` 目标。接入 `mixed` 目标让 skill embedding 被下游生成 loss 联合优化
+5. **跨域泛化**：在 SkillsBench 等外部 benchmark 上测试
 
-的机器上执行：
+---
 
-```bash
-bash scripts/prepare_datasets.sh
+## 十、实验过程问题复盘
+
+### 问题一：YAML Frontmatter 导致 Skills 几乎全被过滤（严重）
+
+**现象**：第一次执行 `crawl_github_skills.py`，从 224K 个 SKILL.md 中仅提取到 11 个 skill（目标 200-500）。质量过滤日志显示 `{'short_description': 487, 'short_body': 2}`——487 个 skill 因 description 太短被砍掉。
+
+**根因**：Claude Skill Registry 中的 SKILL.md 几乎都使用 YAML frontmatter 格式：
+```markdown
+---
+name: skill-creator
+category: development-code
+description: Guide for creating effective skills...
+---
+# Skill Creator
+...
 ```
 
-如果还要继续完整训练：
+但 `parse_skill_md()` 完全不识别 `---` 分隔符。它把 YAML 块当成普通文本跳过，然后将第一个非标题行（往往是 `Status: ACTIVE` 之类的短文本）误认为 description。结果大量 skill 因为 `len(description) < 12` 被质量过滤淘汰。
 
-```bash
-bash scripts/run_pipeline.sh
-```
+**解决**：在 `parse_skill_md()` 开头增加 frontmatter 检测——如果内容以 `---` 开头，就用 `split("---", 2)` 分离 YAML 块，用正则逐行提取 `name`/`description`/`category` 字段，再把剩余部分交给原有的 heading/paragraph 解析逻辑。修复后：**459 skills**，17 个类别。
 
-### 额外说明
+**启示**：
+- 数据 pipeline 中，解析逻辑的小疏漏会导致下游数据量断崖式下降
+- debug 时第一步应看质量过滤的 removal breakdown（代码已经打印了分类统计，直接指向了问题根源）
+- 真实数据的格式远比设计时假设的多样——YAML frontmatter 在 Markdown 生态中是主流格式，不可忽略
 
-数据字段的权威说明已整理在：
-- `data/DATA_FORMATS.md`
+### 问题二：`extra_body` API 参数兼容性（预防性）
 
-新会话如果需要恢复项目状态，优先阅读：
-1. 本文件 `PROJECT_CONTEXT.md`
-2. `data/DATA_FORMATS.md`
-3. `scripts/prepare_datasets.sh`
-4. `scripts/run_pipeline.sh`
+**现象**：`generate_questions.py` 和 `train_rl.py` 中的 LLM API 调用硬编码了 `extra_body={"chat_template_kwargs": {"enable_thinking": False}}`。这是给 Qwen3 文本模型设计的，用于关闭 extended thinking 模式。但实验中使用的是 Qwen3-VL-32B-Instruct（VL 模型），不确定其 vLLM 服务是否支持此参数。
+
+**解决**：在 `QueryGenerator` 类加了一个类级 flag `_supports_extra_body = True`。首次 API 调用时带上 `extra_body`，如果因该参数报错，就将 flag 设为 False，后续所有调用自动降级。实际运行中 VL 模型恰好也支持此参数，降级逻辑未触发——但保证了换模型不会挂。
+
+**启示**：与外部 API 交互时，永远不要假设所有参数都被支持。graceful degradation 比 crash 好，尤其是数据生成这种长时间运行的 pipeline。
+
+### 问题三：后台训练进程输出缓冲（工程）
+
+**现象**：Phase 1 训练用 `| head -50` 截取前 50 行输出来检查是否正常启动。结果输出文件长时间为空——进程在运行（GPU 显存已占用），但看不到任何日志。
+
+**根因**：Python 的 stdout 缓冲 + pipe 到 `head` 时，需要凑够 50 行才会刷新。训练日志被 tqdm 进度条占据（tqdm 使用 `\r` 覆盖同一行），实际"新行"增长很慢。加上 `conda run` 默认会捕获子进程输出。
+
+**解决**：停掉进程，改用 `python -u`（unbuffered stdout）+ `conda run --no-capture-output` 重启，去掉 `head -50`。
+
+**启示**：长时间运行的训练任务，不要用 pipe 截断输出。直接写日志文件或用 unbuffered 模式观察。
+
+### 问题四：RL 微调未能超越监督学习（实验发现）
+
+**现象**：Phase 2 RL 的最佳验证准确率（64.0%）低于 Phase 1 监督结果（69.0%）。RL 训练中 reward 接近 1.0，但验证集 accuracy 在 0.586-0.640 间波动。
+
+**分析**：
+
+1. **监督阶段已经 overfit 到训练集**。训练集 F1=1.0、loss=0.0，skill embedding 空间已被 CE loss 充分分离。RL 的 binary selection reward（对/错）不比 CE loss 提供更多信息。
+
+2. **Embedding proxy reward 信号太弱**。用余弦相似度做 execution reward，本质只衡量两个 embedding 向量的距离。但在 Phase 1 训练完后，正确 skill 的 embedding 和 GT 已完全对齐，余弦相似度接近 1.0，梯度信号极弱。
+
+3. **RL 采样引入噪声**。REINFORCE 从 skill 分布中采样——即使正确率 95%+，5% 的错误采样也通过梯度更新扰动已收敛的 embedding 空间。这解释了 validation accuracy 的波动。
+
+4. **5 epoch 可能不足以稳定**。RL 的 running baseline 需要时间热身，前几个 epoch 的梯度方差较大。
+
+**启示**：
+- RL 微调在 reward 信号不够丰富、监督基线已经很强时，不一定比纯监督更好
+- 如果要让 RL 真正有价值，需要引入监督 loss 不能直接优化的指标（比如 LLM-as-judge 评估 skill 使用后的生成质量）
+- 先确认 RL 的 reward 是否比 supervised loss 提供了"新信息"，再决定是否启用 RL 阶段
+
+### 问题五：语义近似的 Skill 难以区分（数据层面）
+
+**现象**：test set 中大量高度相似的 skill 名：`accessibility-auditing` / `accessibility-auditor` / `accessibility-compliance` / `a11y-checker` / `a11y-tester`。Phase 1 的 92 个错误预测中，很多是把 query 路由到了语义相似的 sibling skill。
+
+**根因**：skill 库只做了名字去重，没有语义去重。从 224K SKILL.md 中提取的 skill 存在大量功能重叠——多个仓库各自定义了几乎相同功能的 skill，只是名字略有不同。一个 linear embedding 层很难在这些高度重叠的语义空间中画出清晰的决策边界。
+
+**启示**：
+- Skill 库的去重/合并策略至关重要。在实际应用中，应先对 skill 做语义聚类（如 embedding cosine > 0.9 的合并），再训练路由器
+- 当前 459 → 297 的过程只做了 stratified split 中的自然筛选，没有主动的语义去重
+- 这也意味着当前 69% 的准确率是在一个"困难"设置下获得的——如果合并语义重复的 skill，准确率会显著更高
+
+### 总结
+
+整个实验真正卡壳的只有**问题一**（frontmatter 解析）。其他问题要么是预防性修复（问题二），要么是工程细节（问题三），要么是实验发现（问题四、五）。核心结论是清晰的：**一个 2.4MB 的可训练 embedding 层就能把 297 类 skill 的路由准确率从 0% 拉到 69%**。瓶颈不在模型，在数据——更多样化的 query、更干净的 skill 分类、更丰富的 RL reward 信号，都是可以继续改进的方向。

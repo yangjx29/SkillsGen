@@ -1,0 +1,30 @@
+Loaded 459 skills
+Processing 376 skills → ~3008 pairs
+
+Top categories to process:
+  general                          113
+  file_system                       43
+  api_integration                   32
+  web_search                        29
+  code_execution                    24
+  security                          22
+  devops                            20
+  ai_ml                             19
+  version_control                   17
+  data_analysis                     15
+  [200/376] total pairs: 2025
+
+Deduplicating...
+
+Final dataset: 3000 pairs (after dedup)
+  Positive pairs:      1485
+  Hard negative pairs: 1515
+    {'same_domain_different_problem': 473, 'same_tech_different_use': 585, 'over_generalized': 457}
+
+Top 10 categories (positive only):
+  general                          425
+  file_system                      175
+  web_search                       125
+  api_integration                  100
+  security                          95
+  code_execution                    90

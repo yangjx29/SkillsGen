@@ -132,6 +132,8 @@ Output as JSON array of strings:
 # ---------------------------------------------------------------------------
 
 class QueryGenerator:
+    _supports_extra_body = True  # class-level flag; cleared on first failure
+
     def __init__(self, model: str, api_base: str, api_key: str = "none"):
         self.client = OpenAI(api_key=api_key, base_url=api_base)
         self.model  = model
@@ -139,7 +141,7 @@ class QueryGenerator:
     def _call(self, prompt: str, n_retries: int = 3) -> Optional[List[str]]:
         for attempt in range(n_retries):
             try:
-                resp = self.client.chat.completions.create(
+                kwargs = dict(
                     model=self.model,
                     messages=[
                         {"role": "system", "content": SYSTEM_PROMPT},
@@ -147,8 +149,21 @@ class QueryGenerator:
                     ],
                     temperature=0.85,
                     max_tokens=2048,
-                    extra_body={"chat_template_kwargs": {"enable_thinking": False}},
                 )
+                if QueryGenerator._supports_extra_body:
+                    kwargs["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+                try:
+                    resp = self.client.chat.completions.create(**kwargs)
+                except Exception as api_err:
+                    if QueryGenerator._supports_extra_body and ("extra_body" in str(api_err).lower()
+                            or "chat_template" in str(api_err).lower()
+                            or "enable_thinking" in str(api_err).lower()):
+                        print("[WARN] extra_body not supported, disabling for future calls")
+                        QueryGenerator._supports_extra_body = False
+                        kwargs.pop("extra_body", None)
+                        resp = self.client.chat.completions.create(**kwargs)
+                    else:
+                        raise
                 text = resp.choices[0].message.content.strip()
 
                 # Extract JSON array

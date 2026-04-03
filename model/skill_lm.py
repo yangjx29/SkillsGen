@@ -200,35 +200,53 @@ class SkillLM(nn.Module):
 
     def get_loss(self, batch: Dict, only_skilltoken: bool = False):
         """
-        Compute cross-entropy loss over the extended vocabulary.
+        在扩展词表 (V+K) 上计算 cross-entropy loss。
 
-        batch keys:
-          input_ids       : (1, T)   — token ids; ignored at skill positions
-          labels          : (1, T)   — targets; skill positions carry vocab_size + skill_id,
-                                        non-skill positions carry the next token id,
-                                        masked positions carry -100
-          skill_positions : dict     — {seq_pos: skill_id} for this example
-                                        (from GeneratedSkillDataset.__getitem__)
+        有两种输入模式：
 
-        The forward pass uses inputs_embeds (not input_ids) so that skill positions
-        carry the correct trainable embedding, matching the inference code path.
+        模式 A — Selection（batch 含 target_skill_id）:
+          input_ids (1, T): prompt 的 token 序列
+          target_skill_id: 正确 skill 的 ID（整数）
+          → 取最后一个位置的 logits，在 V+K 维空间做 CE loss
+          → 类似 297 分类任务，target = vocab_size + skill_id
+
+        模式 B — Sequence（batch 含 labels + skill_positions）:
+          input_ids (1, T): 完整文本的 token 序列
+          labels (1, T): next-token targets，skill 位置标记为 vocab_size+skill_id
+          skill_positions: {位置: skill_id}，用于注入 skill embedding
+          → 全序列 next-token prediction，skill 和普通 token 共同计算 loss
         """
         input_ids = batch["input_ids"].to(self.device)              # (1, T)
 
+        # ========== 模式 A: Selection（只预测最后一个位置的 skill） ==========
         if "target_skill_id" in batch:
             target_skill_id = int(batch["target_skill_id"])
-            token_logits, h = self._forward_base(input_ids)         # (1,T,V), (1,T,D)
-            skill_logits = self.skill_embed(h)                      # (1, T, K)
-            concat_logits = torch.cat([token_logits, skill_logits], dim=-1)
 
-            next_step_logits = concat_logits[:, -1, :]              # (1, V+K)
+            # Step 1: 冻结的 Qwen2.5-3B 做 forward
+            token_logits, h = self._forward_base(input_ids)         # (1,T,V), (1,T,D)
+            #   token_logits: 原始词表 logits, V=151936
+            #   h: 最后一层 hidden states, D=3072
+
+            # Step 2: skill_embed 把 hidden state 投影到 skill 空间
+            skill_logits = self.skill_embed(h)                      # (1, T, K=297)
+
+            # Step 3: 拼成扩展词表 [普通token logits | skill logits]
+            concat_logits = torch.cat([token_logits, skill_logits], dim=-1)  # (1,T,V+K)
+
+            # Step 4: 只取最后一个位置（"is:" 之后）
+            next_step_logits = concat_logits[:, -1, :]              # (1, V+K=152233)
+
+            # Step 5: target = vocab_size + skill_id（在扩展词表中的位置）
             target = torch.tensor(
-                [self.vocab_size + target_skill_id],
+                [self.vocab_size + target_skill_id],                # 如 151936+180=152116
                 device=self.device,
                 dtype=torch.long,
             )
+
+            # Step 6: 标准 cross-entropy，让第 152116 维的 logit 最大
             loss = F.cross_entropy(next_step_logits, target)
 
+            # 统计 per-skill 的 TP/pred/true（用于计算 F1）
             pred_id = torch.argmax(next_step_logits, dim=-1).item()
             tp_list, pred_list, true_list = [], [], []
             for skill_id in range(self.num_skills):
@@ -239,27 +257,28 @@ class SkillLM(nn.Module):
 
             return loss, {"tp": tp_list, "pred": pred_list, "true": true_list}
 
+        # ========== 模式 B: Sequence（全序列 next-token prediction） ==========
         labels = batch["labels"].to(self.device)                    # (1, T)
         skill_positions = batch.get("skill_positions", {})          # {pos: skill_id}
 
-        # Build inputs_embeds: regular token embeds, with skill positions replaced
+        # 构建 inputs_embeds：普通位置用 token embedding，skill 位置替换为 skill_embed.weight[k]
         inputs_embeds = self._build_inputs_embeds(input_ids, skill_positions)
 
-        # Forward through frozen LLM
+        # 用 inputs_embeds（而非 input_ids）过冻结 LLM，保证训推一致
         token_logits, h = self._forward_embeds(inputs_embeds)       # (1,T,V), (1,T,D)
 
-        # Skill logits — gradient flows through skill_embed here
+        # skill_embed 投影到 skill 空间（梯度通过此处流向 skill_embed.weight）
         skill_logits = self.skill_embed(h)                          # (1, T, K)
 
-        # Extended vocabulary: [token_logits | skill_logits]
+        # 拼接扩展词表
         concat_logits = torch.cat([token_logits, skill_logits], dim=-1)   # (1, T, V+K)
 
-        # Shift for next-token prediction
+        # 标准 next-token prediction 的 shift（logits[t] 预测 labels[t+1]）
         shift_logits = concat_logits[:, :-1, :].contiguous()        # (1, T-1, V+K)
         shift_labels = labels[:, 1:].contiguous()                   # (1, T-1)
 
         if only_skilltoken:
-            # Mask out non-skill positions (loss only at skill token targets)
+            # only_skilltoken=True: 只在 skill token 位置计算 loss（mask 掉普通 token）
             mask = (shift_labels < self.vocab_size) & (shift_labels != -100)
             shift_labels = shift_labels.clone()
             shift_labels[mask] = -100

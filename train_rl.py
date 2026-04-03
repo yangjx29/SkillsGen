@@ -51,12 +51,19 @@ from data.skill_dataset import prepare_token_indices
 
 # ---------------------------------------------------------------------------
 # Dataset for generated questions
+# 数据集：加载 LLM 生成的 (query, skill) 训练对
 # ---------------------------------------------------------------------------
 
 class GeneratedSkillDataset:
     """
-    Loads Qwen3-32B generated (question, skill) pairs.
-    Builds input_ids + labels on the fly using the SkillLM tokenizer.
+    加载 LLM 反向生成的 (query, skill) 对，构造模型输入。
+
+    数据流：
+      jsonl 样本 {"query": "...", "skill_key": "<xxx>"}
+        → 拼 prompt: "Task: {query}\nThe appropriate skill to use is:"
+        → tokenize → input_ids (1, T)
+        → 附上 target_skill_id (正确 skill 的整数 ID)
+      模型在 prompt 最后一个位置做 297 分类，预测 skill token。
     """
 
     def __init__(
@@ -73,8 +80,8 @@ class GeneratedSkillDataset:
         self.vocab_size    = vocab_size
         self.max_length    = max_length
 
-        # Build prompt template
-        # Input: "Task: {question}\nSkill:"  → model should predict skill token next
+        # prompt 模板：把用户 query 包装成分类 prompt
+        # 模型需要在 "is:" 之后的位置，从扩展词表 (V+K) 中输出一个 skill token
         self.prompt_template = "Task: {question}\nThe appropriate skill to use is:"
 
         raw = []
@@ -85,13 +92,11 @@ class GeneratedSkillDataset:
                 except Exception:
                     pass
 
+        # 默认只保留正例，负例在 RL 阶段可选使用
         if not include_negatives:
             raw = [r for r in raw if not r.get("is_negative", False)]
 
-        # Only keep skills that are in our skill_dict
-        # Support both formats:
-        #   new: {"question": ..., "skill_name": ..., "skill_key": "<skill>"}
-        #   old: {"question": ..., "skill_name": ..., "difficulty": ..., "is_negative": ...}
+        # 过滤：只保留 skill_dict 中存在的 skill（支持新旧字段格式）
         self.samples = []
         for r in raw:
             skill_key = r.get("skill_key") or f"<{r['skill_name']}>"
@@ -105,13 +110,16 @@ class GeneratedSkillDataset:
     def __len__(self):
         return len(self.samples)
 
+    # 把样本变成模型输入。这里没有 labels 数组，没有 skill_positions。这是 selection 模式的特殊路径——整个序列只需要预测最后一个 token 是哪个 skill。
     def __getitem__(self, idx) -> Dict:
+        """返回一个训练样本：input_ids (1,T) + target_skill_id (int)"""
         sample = self.samples[idx]
-        skill_key = sample["skill_key"]
-        skill_id  = self.skill_dict[skill_key]
+        skill_key = sample["skill_key"]              # 如 "<agent-ops-article-verification>"
+        skill_id  = self.skill_dict[skill_key]        # 如 180（整数 ID）
 
-        # Support both field names: "query" (real data) and "question" (legacy)
+        # 取 query 文本（兼容 "query" 和 "question" 两种字段名）
         q = sample.get("query") or sample.get("question", "")
+        # 1. 拼模板
         prompt = self.prompt_template.format(question=q)
 
         enc = self.tokenizer(
@@ -121,12 +129,14 @@ class GeneratedSkillDataset:
             max_length=self.max_length,
             padding=False,
         )
+        # 2. tokenize
         input_ids = enc["input_ids"].squeeze(0)   # (T,)
 
         q_field = sample.get("query") or sample.get("question", "")
+        # 3. 返回
         return {
-            "input_ids":        input_ids.unsqueeze(0),
-            "target_skill_id":  skill_id,
+            "input_ids":        input_ids.unsqueeze(0),  # (1, T) prompt 的 token 序列
+            "target_skill_id":  skill_id,   # 正确 skill 的 ID，model.get_loss 用此做 CE target
             "skill_id":         skill_id,
             "skill_key":        skill_key,
             "question":         q_field,
@@ -212,11 +222,12 @@ class SequenceSkillDataset:
 
 
 # ---------------------------------------------------------------------------
-# Reward functions
+# Reward functions — 奖励函数
+# Phase 2 RL 使用的三种奖励信号
 # ---------------------------------------------------------------------------
 
 class SelectionReward:
-    """R_selection: binary reward for predicting the correct skill token."""
+    """R_selection: 选对 skill 得 1.0，选错得 0.0（最简单的 binary reward）"""
 
     def __call__(self, predicted_skill_id: int, gt_skill_id: int) -> float:
         return 1.0 if predicted_skill_id == gt_skill_id else 0.0
@@ -224,10 +235,11 @@ class SelectionReward:
 
 class EmbeddingProxyReward:
     """
-    R_execution proxy: cosine similarity between predicted skill embedding
-    and ground truth skill embedding.
-    Approximates "how useful is this skill compared to the correct one?"
-    Used when real execution is not available.
+    R_execution 的代理实现：用预测 skill 与正确 skill 的 embedding 余弦相似度近似
+    "这个 skill 有多接近正确答案"。
+
+    不需要外部 API，适合在无 LLM judge 时使用。
+    缺点：Phase 1 训练后 embedding 已充分分离，此 reward 的区分度较弱。
     """
 
     def __init__(self, skill_embed_weight: torch.Tensor):
@@ -250,10 +262,12 @@ class EmbeddingProxyReward:
 
 class LLMJudgeReward:
     """
-    R_execution via LLM-as-judge.
-    Ask Qwen3-32B: "Given task X, does skill Y help solve it?"
-    Returns 0.0–1.0.
-    Used during RL phase for harder judgment calls.
+    R_execution 的 LLM-as-judge 实现。
+    让 Qwen3-32B 评估："给定任务 X，skill Y 是否适合？"
+    返回 0.0~1.0 的连续分数。
+
+    比 EmbeddingProxyReward 信号更丰富，但需要 vLLM 服务 + 更多计算时间。
+    本次实验未启用此 reward（使用了 EmbeddingProxyReward）。
     """
 
     JUDGE_PROMPT = """You are evaluating whether a chosen skill is appropriate for a given task.
@@ -316,15 +330,25 @@ Respond with ONLY a number between 0.0 and 1.0."""
 
 
 # ---------------------------------------------------------------------------
-# REINFORCE training
+# REINFORCE training — RL 策略梯度训练器
 # ---------------------------------------------------------------------------
 
 class REINFORCETrainer:
     """
-    Simple REINFORCE with:
-    - Running mean baseline to reduce variance
-    - Joint reward R = alpha * R_sel + beta * R_exec
-    - Entropy bonus to encourage exploration
+    REINFORCE 策略梯度训练器。
+
+    核心公式：
+      loss = -log_prob(sampled_skill) * (R - baseline) - entropy_coeff * entropy
+
+    其中：
+      R = alpha * R_selection + beta * R_execution
+      baseline = 指数移动平均的历史 reward（减小方差）
+      entropy bonus = 鼓励探索（防止 policy collapse 到单一 skill）
+
+    训练循环：
+      1. 从 skill 分布中按概率采样一个 skill（不是 argmax）
+      2. 计算联合 reward
+      3. 用 policy gradient 更新 skill_embed
     """
 
     def __init__(
@@ -344,12 +368,13 @@ class REINFORCETrainer:
 
     def sample_skill(self, input_ids: torch.Tensor, temperature: float = 1.0) -> Tuple[int, torch.Tensor]:
         """
-        Sample a skill token from the model distribution.
-        Returns (skill_id, log_prob_tensor).
+        从模型的 skill 分布中按概率采样一个 skill。
+        返回 (skill_id, log_prob, entropy)。
+        注意：RL 阶段用采样（exploration），不用 argmax（exploitation）。
         """
         token_logits, h = self.model._forward_base(input_ids)
-        skill_logits = self.model.skill_embed(h[:, -1, :].float())   # (1, K)
-        # Use only skill logits for skill selection (don't compete with vocab)
+        skill_logits = self.model.skill_embed(h[:, -1, :].float())   # (1, K=297)
+        # 只用 skill logits 做采样（不与普通词表竞争）
         skill_probs = torch.softmax(skill_logits / temperature, dim=-1)  # (1, K)
 
         dist = torch.distributions.Categorical(probs=skill_probs)
@@ -365,8 +390,14 @@ class REINFORCETrainer:
         reward: float,
         sampled_skill_id: int,
     ) -> torch.Tensor:
-        """Compute REINFORCE loss: -(R - baseline) * log_prob + entropy_bonus."""
-        # Update baseline (running mean)
+        """
+        计算 REINFORCE 策略梯度 loss。
+
+        loss = -log_prob(sampled_skill) * advantage - entropy_coeff * entropy
+        advantage = reward - baseline
+        baseline 用指数移动平均更新，减小梯度方差。
+        """
+        # 更新 baseline（指数移动平均）
         self.baseline = (self.baseline_momentum * self.baseline +
                          (1 - self.baseline_momentum) * reward)
 
@@ -380,6 +411,7 @@ class REINFORCETrainer:
         log_prob = dist.log_prob(skill_id_tensor)
         entropy  = dist.entropy()
 
+        # 3. REINFORCE 梯度
         advantage = reward - self.baseline
         loss = -(advantage * log_prob).mean() - self.entropy_coeff * entropy.mean()
         return loss
@@ -414,12 +446,20 @@ def train_supervised(
     sequence_train_dataset=None,
     sequence_val_dataset=None,
 ):
-    """Phase 1: Supervised cross-entropy on skill token positions."""
+    """
+    Phase 1: 监督预训练。
+
+    在 prompt 末尾位置用 cross-entropy loss 训练 skill_embed 层。
+    batch_size=1，逐样本处理，每 epoch 随机打乱 891 个训练样本。
+    只有 skill_embed (3072×297) 被更新，Qwen2.5-3B 完全冻结。
+    """
     print("\n=== Phase 1: Supervised Pre-training ===")
 
+    # 只优化 requires_grad=True 的参数（即 skill_embed 层）
     optimizer = torch.optim.Adam(
         [p for p in model.parameters() if p.requires_grad], lr=args.lr
     )
+    # 余弦退火学习率调度，T_max = 总步数
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
         optimizer, T_max=max(1, args.num_epochs_supervised * len(train_dataset))
     )
@@ -438,11 +478,13 @@ def train_supervised(
         total_loss    = 0.0
 
         for step, idx in enumerate(tqdm(indices, desc=f"Epoch {epoch+1}")):
-            batch = train_dataset[idx]
+            batch = train_dataset[idx]       # 取一个样本 {input_ids, target_skill_id, ...}
             optimizer.zero_grad()
+            # model.get_loss: forward → 扩展词表 logits → CE loss(target=vocab_size+skill_id)
             sel_loss, result = model.get_loss(batch)
             loss = sel_loss
 
+            # sequence/mixed 模式：额外加上 skill 注入后续 token 的生成 loss
             if args.supervised_objective in ("sequence", "mixed"):
                 if sequence_train_dataset is None:
                     raise ValueError(
@@ -452,13 +494,13 @@ def train_supervised(
                 seq_loss, _ = model.get_loss(seq_batch)
                 if args.supervised_objective == "sequence":
                     loss = args.sequence_loss_weight * seq_loss
-                else:
+                else:  # mixed: selection loss + sequence loss
                     loss = sel_loss + args.sequence_loss_weight * seq_loss
 
-            loss.backward()
+            loss.backward()                  # 梯度只流过 skill_embed（LM 冻结）
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()
-            scheduler.step()
+            scheduler.step()                 # 每步更新学习率（余弦退火）
 
             total_loss += loss.item()
             for k, v in result.items():
@@ -496,6 +538,7 @@ def train_supervised(
               f"P={val_m['precision']:.3f}  R={val_m['recall']:.3f}  "
               f"loss={val_loss/max(1,len(val_dataset)):.4f}")
 
+        # 保存 checkpoint（只保存 skill_embed 的 state_dict，约 2.4MB）
         ckpt = os.path.join(save_dir, f"epoch_{epoch+1}_f1={val_m['f1']:.3f}.pth")
         torch.save(model.skill_embed.state_dict(), ckpt)
 
@@ -511,7 +554,14 @@ def train_supervised(
 
 def train_rl(args, model: SkillLM, train_dataset, val_dataset,
              skill_list, skill_info: Dict):
-    """Phase 2: REINFORCE with joint reward R = alpha*R_sel + beta*R_exec."""
+    """
+    Phase 2: RL 微调（REINFORCE 策略梯度）。
+
+    与 Phase 1 的区别：
+      - Phase 1 用 argmax + CE loss（监督学习）
+      - Phase 2 用 sample + policy gradient（强化学习）
+    联合奖励：R = alpha * R_selection + beta * R_execution
+    """
     print(f"\n=== Phase 2: RL Fine-tuning (alpha={args.alpha}, beta={args.beta}) ===")
 
     trainer   = REINFORCETrainer(model, alpha=args.alpha, beta=args.beta)
@@ -549,11 +599,13 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
             gt_skill_id = batch["skill_id"]
 
             # Sample action (skill selection)
+            # 1. 从 skill 分布中采样（不是取 argmax
             sampled_skill_id, log_prob, entropy = trainer.sample_skill(
                 input_ids, temperature=args.rl_temperature
             )
 
             # Compute rewards
+            # TODO 2. 计算 reward 这里还需要设计
             r_sel = sel_reward(sampled_skill_id, gt_skill_id)
             r_exec = exec_reward(sampled_skill_id, gt_skill_id)
 

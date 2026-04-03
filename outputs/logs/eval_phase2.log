@@ -1,0 +1,309 @@
+Loading model: /home/Dataset/Models/Qwen/Qwen2.5-3B-Instruct
+`torch_dtype` is deprecated! Use `dtype` instead!
+Loading checkpoint shards:   0%|          | 0/2 [00:00<?, ?it/s]Loading checkpoint shards:  50%|█████     | 1/2 [00:23<00:23, 23.52s/it]Loading checkpoint shards: 100%|██████████| 2/2 [00:36<00:00, 17.33s/it]Loading checkpoint shards: 100%|██████████| 2/2 [00:36<00:00, 18.26s/it]
+Loaded skill embeddings from checkpoints/qwen3b/phase2/best.pth
+Evaluating on 297 examples from data/processed/test.jsonl
+  0%|          | 0/297 [00:00<?, ?it/s]  0%|          | 1/297 [00:00<02:33,  1.93it/s]  1%|▏         | 4/297 [00:00<00:39,  7.46it/s]  2%|▏         | 7/297 [00:00<00:23, 12.38it/s]  4%|▎         | 11/297 [00:00<00:16, 17.75it/s]  5%|▌         | 15/297 [00:01<00:13, 21.48it/s]  6%|▋         | 19/297 [00:01<00:11, 24.20it/s]  7%|▋         | 22/297 [00:01<00:10, 25.36it/s]  8%|▊         | 25/297 [00:01<00:10, 26.26it/s]  9%|▉         | 28/297 [00:01<00:10, 26.88it/s] 10%|█         | 31/297 [00:01<00:09, 27.33it/s] 11%|█▏        | 34/297 [00:01<00:09, 28.03it/s] 13%|█▎        | 38/297 [00:01<00:08, 28.78it/s] 14%|█▍        | 41/297 [00:01<00:08, 28.83it/s] 15%|█▍        | 44/297 [00:02<00:08, 28.52it/s] 16%|█▌        | 48/297 [00:02<00:08, 28.95it/s] 18%|█▊        | 52/297 [00:02<00:08, 29.21it/s] 19%|█▊        | 55/297 [00:02<00:08, 29.29it/s] 20%|█▉        | 58/297 [00:02<00:08, 29.35it/s] 21%|██        | 61/297 [00:02<00:08, 29.10it/s] 22%|██▏       | 64/297 [00:02<00:08, 29.04it/s] 23%|██▎       | 68/297 [00:02<00:07, 30.04it/s] 24%|██▍       | 71/297 [00:02<00:07, 29.88it/s] 25%|██▍       | 74/297 [00:03<00:07, 29.76it/s] 26%|██▌       | 77/297 [00:03<00:07, 29.15it/s] 27%|██▋       | 80/297 [00:03<00:07, 29.10it/s] 28%|██▊       | 83/297 [00:03<00:07, 29.15it/s] 29%|██▉       | 87/297 [00:03<00:07, 29.82it/s] 30%|███       | 90/297 [00:03<00:06, 29.78it/s] 32%|███▏      | 94/297 [00:03<00:06, 29.85it/s] 33%|███▎      | 97/297 [00:03<00:06, 29.59it/s] 34%|███▎      | 100/297 [00:03<00:06, 29.34it/s] 35%|███▌      | 104/297 [00:04<00:06, 29.78it/s] 36%|███▋      | 108/297 [00:04<00:06, 29.89it/s] 38%|███▊      | 112/297 [00:04<00:06, 29.92it/s] 39%|███▊      | 115/297 [00:04<00:06, 29.66it/s] 40%|███▉      | 118/297 [00:04<00:06, 29.50it/s] 41%|████      | 122/297 [00:04<00:05, 30.04it/s] 42%|████▏     | 125/297 [00:04<00:05, 29.85it/s] 43%|████▎     | 128/297 [00:04<00:05, 29.86it/s] 44%|████▍     | 131/297 [00:04<00:05, 29.78it/s] 45%|████▌     | 134/297 [00:05<00:05, 29.56it/s] 46%|████▋     | 138/297 [00:05<00:05, 29.55it/s] 48%|████▊     | 142/297 [00:05<00:05, 29.64it/s] 49%|████▉     | 145/297 [00:05<00:05, 29.65it/s] 50%|█████     | 149/297 [00:05<00:04, 29.87it/s] 51%|█████     | 152/297 [00:05<00:04, 29.73it/s] 53%|█████▎    | 156/297 [00:05<00:04, 29.89it/s] 54%|█████▍    | 160/297 [00:05<00:04, 29.84it/s] 55%|█████▌    | 164/297 [00:06<00:04, 29.99it/s] 56%|█████▌    | 167/297 [00:06<00:04, 29.70it/s] 57%|█████▋    | 170/297 [00:06<00:04, 29.31it/s] 59%|█████▊    | 174/297 [00:06<00:04, 30.00it/s] 60%|█████▉    | 178/297 [00:06<00:03, 29.95it/s] 61%|██████▏   | 182/297 [00:06<00:03, 29.97it/s] 62%|██████▏   | 185/297 [00:06<00:03, 29.80it/s] 63%|██████▎   | 188/297 [00:06<00:03, 29.71it/s] 64%|██████▍   | 191/297 [00:06<00:03, 29.68it/s] 65%|██████▌   | 194/297 [00:07<00:03, 29.52it/s] 67%|██████▋   | 198/297 [00:07<00:03, 29.40it/s] 68%|██████▊   | 201/297 [00:07<00:03, 29.30it/s] 69%|██████▊   | 204/297 [00:07<00:03, 29.38it/s] 70%|███████   | 208/297 [00:07<00:02, 29.96it/s] 71%|███████▏  | 212/297 [00:07<00:02, 30.25it/s] 73%|███████▎  | 216/297 [00:07<00:02, 29.76it/s] 74%|███████▍  | 220/297 [00:07<00:02, 30.10it/s] 75%|███████▌  | 224/297 [00:08<00:02, 30.09it/s] 77%|███████▋  | 228/297 [00:08<00:02, 30.31it/s] 78%|███████▊  | 232/297 [00:08<00:02, 29.62it/s] 79%|███████▉  | 235/297 [00:08<00:02, 29.49it/s] 80%|████████  | 238/297 [00:08<00:01, 29.61it/s] 81%|████████  | 241/297 [00:08<00:01, 29.54it/s] 82%|████████▏ | 245/297 [00:08<00:01, 29.72it/s] 84%|████████▎ | 248/297 [00:08<00:01, 29.14it/s] 85%|████████▍ | 252/297 [00:09<00:01, 29.45it/s] 86%|████████▌ | 255/297 [00:09<00:01, 29.59it/s] 87%|████████▋ | 259/297 [00:09<00:01, 29.79it/s] 88%|████████▊ | 262/297 [00:09<00:01, 29.63it/s] 89%|████████▉ | 265/297 [00:09<00:01, 29.60it/s] 91%|█████████ | 269/297 [00:09<00:00, 30.04it/s] 92%|█████████▏| 273/297 [00:09<00:00, 30.74it/s] 93%|█████████▎| 277/297 [00:09<00:00, 30.27it/s] 95%|█████████▍| 281/297 [00:09<00:00, 30.33it/s] 96%|█████████▌| 285/297 [00:10<00:00, 30.14it/s] 97%|█████████▋| 289/297 [00:10<00:00, 30.87it/s] 99%|█████████▊| 293/297 [00:10<00:00, 30.17it/s]100%|██████████| 297/297 [00:10<00:00, 29.79it/s]100%|██████████| 297/297 [00:10<00:00, 28.26it/s]
+
+Overall accuracy: 0.663 (197/297)
+
+Per-skill accuracy:
+  <0-slip-box>               1.000  (1/1)
+  <00-build-agentic-skill>   0.000  (0/1)
+  <00-build-alignment-skill>  1.000  (1/1)
+  <00-build-data-engineering-skill>  1.000  (1/1)
+  <00-build-evaluation-skill>  1.000  (1/1)
+  <00-build-fine-tuning-skill>  0.000  (0/1)
+  <00-build-integration-skill>  0.000  (0/1)
+  <00-build-serving-skill>   0.000  (0/1)
+  <00-build-your-apps-sdk-skill>  1.000  (1/1)
+  <00-build-your-chatkit-skill>  0.000  (0/1)
+  <00-build-your-claude-agent-skill>  1.000  (1/1)
+  <00-build-your-cloud-security-skill>  1.000  (1/1)
+  <00-build-your-dapr-skill>  1.000  (1/1)
+  <00-build-your-docker-skill>  1.000  (1/1)
+  <00-build-your-evals-skill>  0.000  (0/1)
+  <00-build-your-fastapi-skill>  1.000  (1/1)
+  <00-build-your-gitops-skill>  1.000  (1/1)
+  <00-build-your-helm-skill>  1.000  (1/1)
+  <00-build-your-kubernetes-skill>  1.000  (1/1)
+  <00-build-your-mcp-server-skill>  0.000  (0/1)
+  <00-build-your-observability-skill>  1.000  (1/1)
+  <00-meta-chain-flow-150>   0.000  (0/1)
+  <00-samples-policy>        0.000  (0/1)
+  <01-meta-chain-of-skills-150>  0.000  (0/1)
+  <01-policy>                0.000  (0/1)
+  <01-quickstart-senpi-ai-docs>  0.000  (0/1)
+  <01-quickstart>            1.000  (1/1)
+  <01-singleton>             1.000  (1/1)
+  <0100>                     1.000  (1/1)
+  <02-guides>                1.000  (1/1)
+  <02-meta-skill-forge-150>  1.000  (1/1)
+  <0200>                     1.000  (1/1)
+  <03-investment-and-time-accounting>  1.000  (1/1)
+  <03-simulation>            1.000  (1/1)
+  <03-ssot>                  1.000  (1/1)
+  <04-systematic-slow-reading>  1.000  (1/1)
+  <1-determine-techstack>    1.000  (1/1)
+  <10x-vision>               1.000  (1/1)
+  <11-continue-session-150>  1.000  (1/1)
+  <110-java-maven-best-practices>  0.000  (0/1)
+  <111-java-maven-dependencies>  1.000  (1/1)
+  <112-java-maven-plugins>   1.000  (1/1)
+  <113-java-maven-documentation>  1.000  (1/1)
+  <12-factor-apps>           0.000  (0/1)
+  <121-java-object-oriented-design>  1.000  (1/1)
+  <122-java-type-design>     1.000  (1/1)
+  <123-java-exception-handling>  1.000  (1/1)
+  <124-java-secure-coding>   1.000  (1/1)
+  <125-java-concurrency>     1.000  (1/1)
+  <128-java-generics>        1.000  (1/1)
+  <131-java-testing-unit-testing>  1.000  (1/1)
+  <132-java-testing-integration-testing>  1.000  (1/1)
+  <141-java-refactoring-with-modern-features>  1.000  (1/1)
+  <142-java-functional-programming>  1.000  (1/1)
+  <143-java-functional-exception-handling>  1.000  (1/1)
+  <144-java-data-oriented-programming>  0.000  (0/1)
+  <170-java-documentation>   1.000  (1/1)
+  <171-java-adr>             1.000  (1/1)
+  <172-java-diagrams>        1.000  (1/1)
+  <173-java-agents>          1.000  (1/1)
+  <1c-bsl-code-generation>   1.000  (1/1)
+  <1password-cli>            1.000  (1/1)
+  <1password-direnv-secrets>  1.000  (1/1)
+  <1password>                0.000  (0/1)
+  <2-categorize-files>       1.000  (1/1)
+  <2016-06>                  1.000  (1/1)
+  <20251026-create-write-subagent-skill-wesleymfrederick-cc-wor>  1.000  (1/1)
+  <20251026-create-write-subagent-skill>  0.000  (0/1)
+  <2026-coach>               1.000  (1/1)
+  <2agent>                   1.000  (1/1)
+  <2d-games>                 0.000  (0/1)
+  <3-identifying-architecture>  1.000  (1/1)
+  <317>                      1.000  (1/1)
+  <33god_system_expert>      0.000  (0/1)
+  <35-google-adk-reliable-agents-majiayu000-claude-skill-regist>  1.000  (1/1)
+  <35-google-adk-reliable-agents>  0.000  (0/1)
+  <37signals-rails-style>    1.000  (1/1)
+  <3d-building-mechanics>    1.000  (1/1)
+  <3d-games>                 1.000  (1/1)
+  <3d-spatial>               1.000  (1/1)
+  <3d-visualizer>            1.000  (1/1)
+  <3d_composition_visualization>  0.000  (0/1)
+  <4-domain-deep-dive>       1.000  (1/1)
+  <40-claude-plugin>         1.000  (1/1)
+  <5-styleguide-generation>  1.000  (1/1)
+  <6-build-instructions>     1.000  (1/1)
+  <80-livekit-agents-panaversity-agentfactory>  1.000  (1/1)
+  <81-pipecat-panaversity-agentfactory>  0.000  (0/1)
+  <81-pipecat>               1.000  (1/1)
+  <9d-framework>             1.000  (1/1)
+  <a11y-annotation-generator>  1.000  (1/1)
+  <a11y-checker-ci>          1.000  (1/1)
+  <a11y-checker>             1.000  (1/1)
+  <a11y-specialist>          0.000  (0/1)
+  <a11y-tester>              1.000  (1/1)
+  <a2a-agents>               1.000  (1/1)
+  <a2a-protocol-impl>        1.000  (1/1)
+  <a2a-sdk-patterns>         0.000  (0/1)
+  <a2ui-v0-8>                1.000  (1/1)
+  <ab-testing-infrastructure>  1.000  (1/1)
+  <about>                    1.000  (1/1)
+  <abp-infrastructure-patterns>  1.000  (1/1)
+  <absinthe-schema>          1.000  (1/1)
+  <academic-letter-architect>  1.000  (1/1)
+  <academic-reading-workflow>  1.000  (1/1)
+  <academic-research>        1.000  (1/1)
+  <academic-reviewer>        1.000  (1/1)
+  <academic-task-planner>    1.000  (1/1)
+  <academic-writing-cs>      1.000  (1/1)
+  <academic-writing-standards>  1.000  (1/1)
+  <academic_bluebook>        1.000  (1/1)
+  <academic_researcher>      1.000  (1/1)
+  <accelerator-research-agent>  1.000  (1/1)
+  <access-management>        1.000  (1/1)
+  <accessibility-advocate>   1.000  (1/1)
+  <accessibility-auditing>   0.000  (0/1)
+  <accessibility-auditor>    0.000  (0/1)
+  <accessibility-compliance>  1.000  (1/1)
+  <accessibility-issues>     0.000  (0/1)
+  <accessibility-readability>  1.000  (1/1)
+  <accessibility>            0.000  (0/1)
+  <accessibility_patterns>   0.000  (0/1)
+  <account-recovery>         0.000  (0/1)
+  <account-security-validation>  1.000  (1/1)
+  <action-bias>              0.000  (0/1)
+  <action-cable-realtime>    1.000  (1/1)
+  <action-item-organizer>    1.000  (1/1)
+  <action-plan-150>          0.000  (0/1)
+  <actions-cicd-practices>   1.000  (1/1)
+  <ad-assessment-documents>  0.000  (0/1)
+  <adb-skill-generator>      1.000  (1/1)
+  <add-authorization-methods>  1.000  (1/1)
+  <add-dependency>           0.000  (0/1)
+  <add-doc>                  1.000  (1/1)
+  <add-docs>                 1.000  (1/1)
+  <add-embedding-support>    0.000  (0/1)
+  <add-k8s-service>          1.000  (1/1)
+  <add-keyboard-nav>         1.000  (1/1)
+  <add-neon-docs>            1.000  (1/1)
+  <add-node>                 1.000  (1/1)
+  <add-note>                 0.000  (0/1)
+  <add-url>                  1.000  (1/1)
+  <add_feature>              1.000  (1/1)
+  <adding-markdown-highlighted-comments>  0.000  (0/1)
+  <adding_a_configuration_property>  1.000  (1/1)
+  <adding_a_functional_endpoint>  0.000  (0/1)
+  <adding_a_metric>          1.000  (1/1)
+  <adding_to_your_knowledgebase>  1.000  (1/1)
+  <adhd-friendly-documentation>  1.000  (1/1)
+  <ado-mapper>               0.000  (0/1)
+  <adr-architecture>         0.000  (0/1)
+  <adr-code-traceability>    1.000  (1/1)
+  <advanced-features-2025>   0.000  (0/1)
+  <advanced-math-tradingsignal-processing-features>  1.000  (1/1)
+  <advanced-text-search-matching>  1.000  (1/1)
+  <advanced-workflows>       0.000  (0/1)
+  <advanced_formily_patterns>  0.000  (0/1)
+  <adversarial-code-review>  0.000  (0/1)
+  <advisor-triggers>         0.000  (0/1)
+  <affiliate-compliance-check>  1.000  (1/1)
+  <affinity-mcp-workflows>   1.000  (1/1)
+  <agency-workflow-patterns>  0.000  (0/1)
+  <agent-adaptive-coordinator>  1.000  (1/1)
+  <agent-agent-organizer>    1.000  (1/1)
+  <agent-agent>              1.000  (1/1)
+  <agent-agentic-payments>   0.000  (0/1)
+  <agent-analyze-code-quality>  1.000  (1/1)
+  <agent-arch-system-design>  1.000  (1/1)
+  <agent-architecture>       0.000  (0/1)
+  <agent-authentication>     1.000  (1/1)
+  <agent-builder>            1.000  (1/1)
+  <agent-communication>      1.000  (1/1)
+  <agent-compliance-auditor>  0.000  (0/1)
+  <agent-content-marketer>   0.000  (0/1)
+  <agent-coordination>       0.000  (0/1)
+  <agent-dependency-manager>  1.000  (1/1)
+  <agent-extend>             1.000  (1/1)
+  <agent-hierarchy-diagram>  0.000  (0/1)
+  <agent-mail>               1.000  (1/1)
+  <agent-memory>             0.000  (0/1)
+  <agent-ops-article-verification>  1.000  (1/1)
+  <agent-ops-build>          1.000  (1/1)
+  <agent-ops-docker-review>  1.000  (1/1)
+  <agent-ops-install>        0.000  (0/1)
+  <agent-ops-interview>      0.000  (0/1)
+  <agent-ops-reality-audit>  1.000  (1/1)
+  <agent-ops-spec>           0.000  (0/1)
+  <agent-ops-state>          1.000  (1/1)
+  <agent-ops-testing>        0.000  (0/1)
+  <agent-ops-versioning>     1.000  (1/1)
+  <agent-orchestration>      1.000  (1/1)
+  <agent-orchestrator-manager>  0.000  (0/1)
+  <agent-organizer>          0.000  (0/1)
+  <agent-product-manager>    0.000  (0/1)
+  <agent-project-manager>    0.000  (0/1)
+  <agent-security-auditor>   0.000  (0/1)
+  <agent-seo-specialist>     1.000  (1/1)
+  <agent_runtime_overview>   1.000  (1/1)
+  <agentuity-cli-cloud-eval-run-list>  1.000  (1/1)
+  <agentuity-cli-cloud-scp-download>  1.000  (1/1)
+  <agentuity-cli-cloud-scp-upload>  1.000  (1/1)
+  <aggregating-gauge-metrics>  1.000  (1/1)
+  <agile-planning>           1.000  (1/1)
+  <ai-creative-strategist>   1.000  (1/1)
+  <ai-image-generation>      1.000  (1/1)
+  <ai-model-cascade>         1.000  (1/1)
+  <amplitude-navigator>      1.000  (1/1)
+  <analyzing-protocols>      0.000  (0/1)
+  <analyzing-session-management>  0.000  (0/1)
+  <annotate-talk>            1.000  (1/1)
+  <apex>                     1.000  (1/1)
+  <api-design-principles>    0.000  (0/1)
+  <api-testing-patterns>     1.000  (1/1)
+  <applying-brand-guidelines>  1.000  (1/1)
+  <art>                      1.000  (1/1)
+  <article-analysis>         1.000  (1/1)
+  <article-extractor>        1.000  (1/1)
+  <article-title-optimizer>  1.000  (1/1)
+  <artifacts-builder>        1.000  (1/1)
+  <asset-approval>           1.000  (1/1)
+  <astro-content>            1.000  (1/1)
+  <astro-i18n>               0.000  (0/1)
+  <astro-seo>                1.000  (1/1)
+  <auxiliary-scripts>        1.000  (1/1)
+  <backend_database_expert>  1.000  (1/1)
+  <backend_nodejs_expert>    0.000  (0/1)
+  <blog_post_writer>         1.000  (1/1)
+  <brainstorming>            1.000  (1/1)
+  <browser_automation_expert>  1.000  (1/1)
+  <ceo-advisor>              0.000  (0/1)
+  <claude-a11y-audit>        0.000  (0/1)
+  <claude-agent-ts-sdk>      0.000  (0/1)
+  <claude-code-tips>         1.000  (1/1)
+  <claude-ecosystem-promoter>  1.000  (1/1)
+  <claude-ecosystem>         0.000  (0/1)
+  <code-reviewer>            0.000  (0/1)
+  <constitution-validator-agent>  0.000  (0/1)
+  <container-security-scanner>  1.000  (1/1)
+  <content-research-writer>  0.000  (0/1)
+  <create-skill>             1.000  (1/1)
+  <cto-advisor>              0.000  (0/1)
+  <database-optimizer>       0.000  (0/1)
+  <deduplication>            1.000  (1/1)
+  <discord-nitro>            0.000  (0/1)
+  <example-framework-skill>  1.000  (1/1)
+  <flow-nexus-neural>        1.000  (1/1)
+  <flutter_development_expert>  0.000  (0/1)
+  <frontend-design>          0.000  (0/1)
+  <generate-docstrings>      1.000  (1/1)
+  <github-multi-repo>        1.000  (1/1)
+  <github_search_discovery>  0.000  (0/1)
+  <google-calendar-sync>     1.000  (1/1)
+  <insurance-expert>         0.000  (0/1)
+  <macro-agent>              1.000  (1/1)
+  <mcp-builder>              0.000  (0/1)
+  <meta_dispatcher_task_orchestrator>  1.000  (1/1)
+  <moai-foundation-claude>   0.000  (0/1)
+  <moai-foundation-context>  0.000  (0/1)
+  <moai-foundation-core>     0.000  (0/1)
+  <moai-lang-typescript>     0.000  (0/1)
+  <moai-platform-firestore>  1.000  (1/1)
+  <moai-workflow-ddd>        0.000  (0/1)
+  <moai-workflow-templates>  0.000  (0/1)
+  <mobile-testing>           1.000  (1/1)
+  <model-selection>          0.000  (0/1)
+  <pdf>                      1.000  (1/1)
+  <planning>                 0.000  (0/1)
+  <plot-keypoints>           1.000  (1/1)
+  <portfolio-manager-agent>  1.000  (1/1)
+  <product-appeal-analyzer>  0.000  (0/1)
+  <prompt-architect>         0.000  (0/1)
+  <quality-gate>             1.000  (1/1)
+  <quality-metrics>          1.000  (1/1)
+  <research>                 0.000  (0/1)
+  <resume>                   1.000  (1/1)
+  <reviewer-agent>           1.000  (1/1)
+  <risk-profile>             1.000  (1/1)
+  <safe-agent-selective>     1.000  (1/1)
+  <secops-hunt>              1.000  (1/1)
+  <sequential-thinking>      0.000  (0/1)
+  <skill-creator>            0.000  (0/1)
+  <skiplagged>               1.000  (1/1)
+  <sse-resilience>           1.000  (1/1)
+  <state-directory-manager>  1.000  (1/1)
+  <string>                   1.000  (1/1)
+  <tech_stack_selector_architect>  0.000  (0/1)
+  <trace-requirements>       1.000  (1/1)
+  <typescript-expert>        1.000  (1/1)
+  <ui-ux-pro-max>            0.000  (0/1)
+  <uiux_intelligence_expert>  1.000  (1/1)
+  <vercel-react-best-practices>  0.000  (0/1)
+  <web-design-guidelines>    1.000  (1/1)
+  <web3-manager>             1.000  (1/1)
+  <wix-site-widget>          1.000  (1/1)
+  <wolf-scripts-agents>      0.000  (0/1)
+  <xlsx>                     1.000  (1/1)
+  <your-skill-name>          0.000  (0/1)
+
+Saved 297 results to outputs/phase2.jsonl
