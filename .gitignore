@@ -6,3 +6,5 @@ data/*/*.json
 data/*/*.jsonl
 outputs/*.jsonl
 outputs/*.json
+checkpoints
+write

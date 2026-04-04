@@ -370,6 +370,53 @@ SkillsGen/
 - [x] **Phase 2 RL 微调** — best acc = 0.640
 - [x] **三组对比评估** — zero-shot 0% / Phase1 69.0% / Phase2 66.3%
 
+### V2 改进（2026-04-04）
+
+- [x] **P0: Skill 库清洗** — 459→397 skills（去占位符、修描述、语义去重 threshold=0.85、LLM 重分类 general→具体类别）
+- [x] **P0: 高质量 Query 生成** — 每 skill 12 正例+3 负例，total 6,760 pairs（改进 prompt 加入 category+区分度要求）
+- [x] **P0: 数据规模提升** — train=3972 / val=397 / test=397（每 skill 10+ train）
+- [x] **P1: 重训 Phase 1** — best F1 = **0.836**（vs 旧 0.684，+22%）
+- [x] **P2: RL with LLM-judge** — best acc = **0.824**（vs 旧 0.640，+29%）
+- [x] **评估改进** — 新增 Recall@K, Macro-F1, per-category breakdown
+
+### V2 结果对比
+
+| 指标 | V1 (旧) | V2 (新) | 提升 |
+|------|---------|---------|------|
+| Skills | 297 | 397 | +34% |
+| Train samples | 891 | 3,972 | +346% |
+| Phase 1 F1 | 0.684 | 0.836 | +22% |
+| Phase 2 Acc | 0.640 | 0.824 | +29% |
+| Phase 1 Eval Acc | 69.0% | 81.9% | +12.9% |
+| Phase 1 Recall@5 | N/A | 95.2% | — |
+| Phase 1 Recall@10 | N/A | 97.0% | — |
+| Phase 1 Macro-F1 | N/A | 0.775 | — |
+
+### V2 训练曲线
+
+**Phase 1 V2 (selection, lr=1e-3)**:
+```
+Epoch  1: F1=0.524    Epoch  6: F1=0.798
+Epoch  2: F1=0.632    Epoch  7: F1=0.836 ← best
+Epoch  3: F1=0.718    Epoch  8: F1=0.836
+Epoch  4: F1=0.761    Epoch  9: F1=0.834
+Epoch  5: F1=0.781    Epoch 10: F1=0.834
+```
+
+**Phase 2 V2 (RL + LLM-judge, lr=5e-5)**:
+```
+RL Epoch 1: Acc=0.824 ← best   RL Epoch 4: Acc=0.814
+RL Epoch 2: Acc=0.819           RL Epoch 5: Acc=0.806
+RL Epoch 3: Acc=0.811
+```
+
+### V2 关键改进分析
+
+1. **数据清洗是最大贡献者**：去除占位符 skill 和语义重复后，模型不再需要在高度重叠的 skill 间做无意义区分
+2. **数据规模从 3 条/skill 到 10 条/skill**：防止过拟合，提升泛化（train F1 到 epoch 5 才到 1.0）
+3. **LLM-judge + 更小 lr 让 RL 稳定**：RL accuracy 在 0.806-0.824 间波动，不再像 V1 那样大幅下跌（0.586-0.640）
+4. **Recall@5=95.2%** 说明即使 top-1 错了，正确 skill 大概率在前 5 里，实用性很强
+
 ### 未来改进方向
 
 1. **扩大 Skill 规模**：当前仅用 459 skills。可从 224K 缓存中提取更多（需改进类别推断和去重逻辑）

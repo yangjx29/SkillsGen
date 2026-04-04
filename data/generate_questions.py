@@ -68,12 +68,20 @@ Rules:
 POSITIVE_PROMPT = """Here is an agent skill:
 
 Name: {name}
+Category: {category}
 Description: {description}
 Full implementation:
 {body}
 
 Write {n} realistic task descriptions. Each task should REQUIRE using this skill to complete.
 The user writing the task does NOT know this skill exists — they just describe what they want done.
+
+IMPORTANT:
+- Make tasks DIVERSE: vary the domain, difficulty, and specificity across examples
+- Make tasks DISTINCTIVE: each task should clearly need THIS specific skill, not a similar one
+- Include concrete details: real-sounding file names, URLs, project names, numbers
+- Some tasks should be simple (1 sentence), others complex (2-3 sentences with context)
+- DO NOT use generic phrasing that could apply to many skills
 
 Output as JSON array of strings:
 ["task 1", "task 2", ...]"""
@@ -188,6 +196,7 @@ class QueryGenerator:
         """Truncate skill fields to stay within context limits (following SkillRouter)."""
         return {
             "name":        skill["name"],
+            "category":    skill.get("category", "general"),
             "description": skill.get("description", "")[:300],
             "body":        skill.get("body", "")[:2500],
         }
@@ -195,7 +204,8 @@ class QueryGenerator:
     def generate_positives(self, skill: Dict, n: int = 5) -> List[str]:
         s = self._format_skill(skill)
         prompt = POSITIVE_PROMPT.format(
-            name=s["name"], description=s["description"], body=s["body"], n=n
+            name=s["name"], category=s["category"],
+            description=s["description"], body=s["body"], n=n
         )
         return self._call(prompt) or []
 

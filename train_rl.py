@@ -566,9 +566,9 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
 
     trainer   = REINFORCETrainer(model, alpha=args.alpha, beta=args.beta)
     sel_reward = SelectionReward()
-    exec_reward = EmbeddingProxyReward(model.skill_embed.weight)
 
-    # Optional: LLM judge (only if API available)
+    # LLM judge 优先，embedding proxy 作为 fallback
+    # LLM judge 能提供更丰富的信号（"这个 skill 和正确 skill 有多相关"）
     judge = None
     if args.judge_api_base:
         try:
@@ -577,6 +577,10 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
         except Exception as e:
             print(f"  LLM judge unavailable: {e}, using proxy reward")
 
+    # embedding proxy 作为 fallback（注意：每个 epoch 重新构建，跟踪最新 embedding）
+    exec_reward = EmbeddingProxyReward(model.skill_embed.weight)
+
+    # 使用更小的学习率和 warmup，避免扰动已收敛的 embedding
     optimizer = torch.optim.Adam(
         [p for p in model.parameters() if p.requires_grad], lr=args.lr_rl
     )
@@ -588,6 +592,8 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
 
     for epoch in range(args.num_epochs_rl):
         model.train()
+        # 每个 epoch 重建 proxy reward（跟踪最新 embedding 状态）
+        exec_reward = EmbeddingProxyReward(model.skill_embed.weight)
         indices = list(range(len(train_dataset)))
         random.shuffle(indices)
 
@@ -605,13 +611,13 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
             )
 
             # Compute rewards
-            # TODO 2. 计算 reward 这里还需要设计
             r_sel = sel_reward(sampled_skill_id, gt_skill_id)
-            r_exec = exec_reward(sampled_skill_id, gt_skill_id)
 
-            # LLM judge for hard examples (where r_sel = 0)
-            if judge is not None and r_sel == 0 and random.random() < 0.3:
-                pred_key = model.skill_list.get(sampled_skill_id, "unknown")
+            # R_execution: LLM judge 优先，proxy 兜底
+            if judge is not None and r_sel == 0:
+                # 选错时用 LLM judge 评估"选的 skill 和正确 skill 有多相关"
+                id_to_key = {v: k for k, v in model.skill_dict.items()}
+                pred_key = id_to_key.get(sampled_skill_id, "unknown")
                 gt_key   = batch["skill_key"]
                 pred_info = skill_info.get(pred_key, {})
                 r_exec = judge(
@@ -620,6 +626,8 @@ def train_rl(args, model: SkillLM, train_dataset, val_dataset,
                     pred_skill_desc=pred_info.get("description", ""),
                     gt_skill_name=gt_key,
                 )
+            else:
+                r_exec = exec_reward(sampled_skill_id, gt_skill_id)
 
             # Joint reward
             reward = args.alpha * r_sel + args.beta * r_exec
@@ -740,6 +748,7 @@ def main():
     print(f"Device: {device}")
     print(f"Base model: {args.model}")
 
+    # 混合优化梯度路径变为：sequence_loss → 后续 token logits → attention → skill embedding position →skill_embed.weight。没有这个 flag，mixed 训练退化为纯 selection。
     if args.supervised_objective in ("sequence", "mixed") and not args.allow_skill_context_gradient:
         print("Enabling allow_skill_context_gradient for sequence-based supervision.")
         args.allow_skill_context_gradient = True
